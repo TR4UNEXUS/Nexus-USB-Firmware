@@ -1120,31 +1120,40 @@ namespace ams::fssystem {
         using AlignedStorage      = AlignmentMatchingStoragePooledBuffer<std::shared_ptr<fs::IStorage>, 1>;
 
         /* Validate the hash data. */
-        R_UNLESS(util::IsPowerOfTwo(hash_data.hash_block_size),                     fs::ResultInvalidHierarchicalSha256BlockSize());
+        R_UNLESS(hash_data.hash_block_size >= static_cast<s32>(VerificationStorage::HashSize) && util::IsPowerOfTwo(hash_data.hash_block_size), fs::ResultInvalidHierarchicalSha256BlockSize());
         R_UNLESS(hash_data.hash_layer_count == VerificationStorage::LayerCount - 1, fs::ResultInvalidHierarchicalSha256LayerCount());
 
         /* Get the regions. */
         const auto &hash_region = hash_data.hash_layer_region[0];
         const auto &data_region = hash_data.hash_layer_region[1];
 
+        s64 base_size;
+        R_TRY(base_storage->GetSize(std::addressof(base_size)));
+        R_UNLESS(R_SUCCEEDED(fs::IStorage::CheckAccessRange(hash_region.offset, hash_region.size, base_size)), fs::ResultNcaBaseStorageOutOfRangeC());
+        R_UNLESS(R_SUCCEEDED(fs::IStorage::CheckAccessRange(data_region.offset, data_region.size, base_size)), fs::ResultNcaBaseStorageOutOfRangeC());
+
         /* Determine buffer sizes. */
         constexpr s32 CacheBlockCount = 2;
         const auto hash_buffer_size  = static_cast<size_t>(hash_region.size);
-        const auto cache_buffer_size = CacheBlockCount * hash_data.hash_block_size;
-        const auto total_buffer_size = hash_buffer_size + cache_buffer_size;
+        const size_t block_size = static_cast<size_t>(hash_data.hash_block_size);
+        const size_t data_size = static_cast<size_t>(data_region.size);
+        const size_t data_blocks = data_size / block_size + (data_size % block_size != 0);
+        R_UNLESS(hash_buffer_size % VerificationStorage::HashSize == 0 && hash_buffer_size <= block_size &&
+                 data_blocks <= hash_buffer_size / VerificationStorage::HashSize, fs::ResultNcaBaseStorageOutOfRangeC());
+        size_t cache_buffer_size = CacheBlockCount * static_cast<size_t>(hash_data.hash_block_size);
+        s32 cache_blocks = CacheBlockCount;
 
-        /* Make a buffer holder storage. */
-        auto buffer_hold_storage = fssystem::AllocateShared<MemoryResourceBufferHoldStorage>(std::move(base_storage), m_allocator, total_buffer_size);
+        /* The hash table is required. The two read-ahead blocks are optional. */
+        auto buffer_hold_storage = fssystem::AllocateShared<MemoryResourceBufferHoldStorage>(base_storage, m_allocator, hash_buffer_size + cache_buffer_size);
         R_UNLESS(buffer_hold_storage != nullptr, fs::ResultAllocationMemoryFailedAllocateShared());
+        if (!buffer_hold_storage->IsValid() && hash_buffer_size > 0) {
+            buffer_hold_storage.reset();
+            cache_buffer_size = 0;
+            cache_blocks = 0;
+            buffer_hold_storage = fssystem::AllocateShared<MemoryResourceBufferHoldStorage>(std::move(base_storage), m_allocator, hash_buffer_size);
+            R_UNLESS(buffer_hold_storage != nullptr, fs::ResultAllocationMemoryFailedAllocateShared());
+        }
         R_UNLESS(buffer_hold_storage->IsValid(), fs::ResultAllocationMemoryFailedInNcaFileSystemDriverI());
-
-        /* Get storage size. */
-        s64 base_size;
-        R_TRY(buffer_hold_storage->GetSize(std::addressof(base_size)));
-
-        /* Check that we're within range. */
-        R_UNLESS(hash_region.offset + hash_region.size <= base_size, fs::ResultNcaBaseStorageOutOfRangeC());
-        R_UNLESS(data_region.offset + data_region.size <= base_size, fs::ResultNcaBaseStorageOutOfRangeC());
 
         /* Create the master hash storage. */
         fs::MemoryStorage master_hash_storage(const_cast<Hash *>(std::addressof(hash_data.fs_data_master_hash)), sizeof(Hash));
@@ -1164,7 +1173,7 @@ namespace ams::fssystem {
         R_TRY(verification_storage->Initialize(layer_storages, util::size(layer_storages), hash_data.hash_block_size, buffer_hold_storage->GetBuffer(), hash_buffer_size, hgf));
 
         /* Make the cache storage. */
-        auto cache_storage = fssystem::AllocateShared<CacheStorage>(std::move(verification_storage), hash_data.hash_block_size, static_cast<char *>(buffer_hold_storage->GetBuffer()) + hash_buffer_size, cache_buffer_size, CacheBlockCount);
+        auto cache_storage = fssystem::AllocateShared<CacheStorage>(std::move(verification_storage), hash_data.hash_block_size, static_cast<char *>(buffer_hold_storage->GetBuffer()) + hash_buffer_size, cache_buffer_size, cache_blocks);
         R_UNLESS(cache_storage != nullptr, fs::ResultAllocationMemoryFailedAllocateShared());
 
         /* Make the aligned storage. */

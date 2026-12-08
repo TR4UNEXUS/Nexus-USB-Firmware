@@ -64,12 +64,19 @@ namespace ams::ldr {
                 R_TRY(db.ListContentMetaResult(std::addressof(count), owned, 1, ncm::ContentMetaType::Patch,
                     ncm::ApplicationId{base_key.id}, patch_id.value, patch_id.value));
                 R_UNLESS(count.written != 0, ncm::ResultInvalidContentMetaKey());
-                R_TRY(db.GetContentIdByTypeAndIdOffset(std::addressof(out->patch), patch_key, ncm::ContentType::Program, id_offset));
-                bool has_patch = false;
-                R_TRY(host.Has(std::addressof(has_patch), out->patch));
-                R_UNLESS(has_patch, ncm::ResultContentNotFound()); // never silently boot base instead
-                out->patch_id = patch_key.id;
-                out->patch_version = patch_key.version;
+                ncm::ContentId patch{};
+                const Result indexed = db.GetContentIdByTypeAndIdOffset(std::addressof(patch), patch_key, ncm::ContentType::Program, id_offset);
+                // An update can cover only some programs in a collection. A missing
+                // metadata entry for a child leaves its original Program in effect.
+                if (id_offset == 0 || !ncm::ResultContentNotFound::Includes(indexed)) {
+                    R_TRY(indexed);
+                    bool present = false;
+                    R_TRY(host.Has(std::addressof(present), patch));
+                    R_UNLESS(present, ncm::ResultContentNotFound());
+                    out->patch = patch;
+                    out->patch_id = patch_key.id;
+                    out->patch_version = patch_key.version;
+                }
             }
         }
 

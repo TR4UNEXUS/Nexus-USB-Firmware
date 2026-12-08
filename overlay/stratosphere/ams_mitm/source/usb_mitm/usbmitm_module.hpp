@@ -87,6 +87,12 @@ namespace ams::mitm::usb_storage {
         ncm::ProgramId *out_resolved_program_id,
         const char *content_path,
         ncm::ProgramId requested_program_id, u64 caller_pid);
+    struct UsbLaunchSnapshot;
+    std::shared_ptr<const UsbLaunchSnapshot> MatchNetworkLogo(ncm::ProgramId title, const char *path,
+                                                              size_t bound, ncm::ContentId *archive);
+    Result OpenNetworkLogo(std::shared_ptr<::ams::fs::fsa::IFileSystem> *out,
+                           const std::shared_ptr<const UsbLaunchSnapshot> &snapshot,
+                           const ncm::ContentId &archive, u64 pid);
     Result OpenUsbVerificationFileSystem(std::shared_ptr<::ams::fs::fsa::IFileSystem> *out,
         const char *path, size_t path_bound, ncm::ProgramId requested, ncm::ProgramId title, u32 type);
     Result GetUsbApplicationContentPath(char *out_path, size_t out_size, ncm::ProgramId application_id, ncm::ContentType content_type);

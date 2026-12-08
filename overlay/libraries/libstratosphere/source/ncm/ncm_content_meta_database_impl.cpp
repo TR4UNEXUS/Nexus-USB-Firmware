@@ -70,9 +70,8 @@ namespace ams::ncm {
         // Only content registered by an explicit USB handle can create a map.
         bool queue_usb_mapping = false;
         if (is_sd_application) {
-            ContentId meta{}, control{}, program{};
-            queue_usb_mapping = impl::GetRegisteredUsbApplicationIds(std::addressof(meta), std::addressof(control),
-                std::addressof(program), value.GetPointer(), value.GetSize(), true);
+            queue_usb_mapping = R_SUCCEEDED(impl::VisitBufferedUsbRoutes(ProgramId{key.id}, value.GetPointer(), value.GetSize(),
+                [](ProgramId, const ContentId &, const ContentId &, const ContentId &) -> Result { R_SUCCEED(); }));
         }
         bool preserve_usb_mapping = false;
         if (is_sd_application && !queue_usb_mapping
@@ -453,12 +452,7 @@ namespace ams::ncm {
                 continue;
             }
             R_TRY(get_result);
-            ContentId meta{}, control{}, program{};
-            R_UNLESS(impl::GetRegisteredUsbApplicationIds(std::addressof(meta), std::addressof(control),
-                std::addressof(program), meta_data, meta_size,
-                true), ncm::ResultContentNotFound());
-            R_TRY(RegisterUsbTitleContent(ProgramId{key.id}, meta, control, program));
-            R_TRY(RegisterUsbTitle(ProgramId{key.id}));
+            R_TRY(impl::VisitBufferedUsbRoutes(ProgramId{key.id}, meta_data, meta_size, impl::PublishUsbRoute));
         }
         const bool routing_changed=m_pending_usb_title_id_count || m_pending_stock_title_id_count;
         m_pending_usb_title_id_count = 0;

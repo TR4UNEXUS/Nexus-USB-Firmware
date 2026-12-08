@@ -28,6 +28,11 @@ namespace ams::ncm::recovery {
             std::memcpy(out.GetPointer(),&value,sizeof(value));R_SUCCEED();
         }
         Result GetUsbBackupDiagnostic(const sf::OutBuffer &out) {
+            R_UNLESS(out.GetPointer()!=nullptr, fs::ResultInvalidArgument());
+            if (out.GetSize()==sizeof(UsbRoutingBackupDetail)) {
+                UsbRoutingBackupDetail value{};R_TRY(QueryUsbRoutingBackupDetail(&value));
+                std::memcpy(out.GetPointer(),&value,sizeof(value));R_SUCCEED();
+            }
             R_UNLESS(out.GetSize()==sizeof(UsbRoutingBackupDiagnostic),fs::ResultInvalidArgument());
             UsbRoutingBackupDiagnostic value{};R_TRY(QueryUsbRoutingBackupDiagnostic(&value));
             std::memcpy(out.GetPointer(),&value,sizeof(value));R_SUCCEED();
@@ -40,7 +45,8 @@ namespace ams::ncm::recovery {
             // Read-only, no mounts, placeholder writes or registration effects.
             // Bit 1: explicit per-handle USB installs and native-safe metadata
             // ownership. Queryable even while no USB drive is connected.
-            const u32 caps[]{usb_limits::Magic,usb_limits::Abi,usb_limits::Titles,usb_limits::Content,15,0};
+            constexpr u32 extended_map_diagnosis = 1u << 4;
+            const u32 caps[]{usb_limits::Magic,usb_limits::Abi,usb_limits::Titles,usb_limits::Content,15u | extended_map_diagnosis,0};
             R_UNLESS(out.GetSize()==sizeof(caps),fs::ResultInvalidArgument());
             std::memcpy(out.GetPointer(),caps,sizeof(caps));R_SUCCEED();
         }

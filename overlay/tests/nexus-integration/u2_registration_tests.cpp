@@ -119,7 +119,13 @@ struct Service {
         return {};
     }
 };
-struct EjectLease{Result Acquire(Service*s,u64 g){return s->Check(g);}};
+struct LeaseOwner { const char *kind; const char *path; };
+struct EjectLease {
+    Result Acquire(Service *service, u64 generation, LeaseOwner owner) {
+        assert(owner.kind && owner.path);
+        return service->Check(generation);
+    }
+};
 }}
 namespace content_stats {std::atomic<int>create_attempts{},creates{},renames{};void ResultRecorded(int){}}
 #include "u1_helpers.inc"

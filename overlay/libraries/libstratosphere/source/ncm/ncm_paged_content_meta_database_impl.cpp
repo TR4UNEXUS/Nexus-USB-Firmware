@@ -80,9 +80,8 @@ namespace ams::ncm {
         // Only content registered by an explicit USB handle can create a map.
         bool queue_usb_mapping = false;
         if (is_sd_application) {
-            ContentId meta{}, control{}, program{};
-            queue_usb_mapping = impl::GetRegisteredUsbApplicationIds(std::addressof(meta), std::addressof(control),
-                std::addressof(program), value.GetPointer(), value.GetSize(), true);
+            queue_usb_mapping = R_SUCCEEDED(impl::VisitBufferedUsbRoutes(ProgramId{key.id}, value.GetPointer(), value.GetSize(),
+                [](ProgramId, const ContentId &, const ContentId &, const ContentId &) -> Result { R_SUCCEED(); }));
         }
         bool preserve_usb_mapping = false;
         if (is_sd_application && !queue_usb_mapping
@@ -341,34 +340,6 @@ namespace ams::ncm {
         R_SUCCEED();
     }
 
-    Result PagedContentMetaDatabaseImpl::GetRegisteredUsbIds(ContentId *meta, ContentId *control, ContentId *program, const ContentMetaKey &key) {
-        Reader reader(m_store);
-        R_TRY(this->OpenReader(std::addressof(reader), key));
-        R_UNLESS(reader.GetContentCount() != 0, ncm::ResultContentNotFound());
-        *meta = *control = *program = InvalidContentId;
-        u16 control_offset = 256, program_offset = 256;
-        constexpr bool require_locations = true;
-        bool registered_this_boot = false;
-        for (size_t i = 0; i < reader.GetContentCount(); ++i) {
-            ContentInfo info{};
-            R_TRY(reader.ReadContentInfo(std::addressof(info), i));
-            R_UNLESS(info.GetId() != InvalidContentId && (!require_locations || IsUsbContentLocationRegistered(info.GetId())), ncm::ResultContentNotFound());
-            if (require_locations) registered_this_boot |= WasUsbContentRegisteredThisBoot(info.GetId());
-            switch (info.GetType()) {
-                case ContentType::Meta: *meta = info.GetId(); break;
-                case ContentType::Control:
-                    if (info.GetIdOffset() < control_offset) { control_offset = info.GetIdOffset(); *control = info.GetId(); }
-                    break;
-                case ContentType::Program:
-                    if (info.GetIdOffset() < program_offset) { program_offset = info.GetIdOffset(); *program = info.GetId(); }
-                    break;
-                default: break;
-            }
-        }
-        R_UNLESS((!require_locations || registered_this_boot) && *meta != InvalidContentId && *control != InvalidContentId && *program != InvalidContentId, ncm::ResultContentNotFound());
-        R_SUCCEED();
-    }
-
     Result PagedContentMetaDatabaseImpl::Commit() {
         std::scoped_lock lk(m_mutex);
         R_TRY(this->EnsureAvailable());
@@ -377,12 +348,12 @@ namespace ams::ncm {
         R_TRY(m_store.Commit());
         for (s32 i = 0; i < m_pending_usb_title_id_count; ++i) {
             const auto key = m_pending_usb_title_ids[i];
-            ContentId meta{}, control{}, program{};
-            const Result result = this->GetRegisteredUsbIds(std::addressof(meta), std::addressof(control), std::addressof(program), key);
-            if (ncm::ResultContentMetaNotFound::Includes(result)) continue;
-            R_TRY(result);
-            R_TRY(RegisterUsbTitleContent(ProgramId{key.id}, meta, control, program));
-            R_TRY(RegisterUsbTitle(ProgramId{key.id}));
+            Reader reader(m_store);
+            const Result opened = this->OpenReader(&reader, key);
+            if (ncm::ResultContentMetaNotFound::Includes(opened)) continue;
+            R_TRY(opened);
+            R_TRY(impl::VisitUsbApplicationRoutes(ProgramId{key.id}, reader.GetContentCount(),
+                [&](ContentInfo *out, size_t i) { return reader.ReadContentInfo(out, i); }, impl::PublishUsbRoute, true));
         }
         const bool routing_changed=m_pending_usb_title_id_count || m_pending_stock_title_id_count;
         m_pending_usb_title_id_count = 0;

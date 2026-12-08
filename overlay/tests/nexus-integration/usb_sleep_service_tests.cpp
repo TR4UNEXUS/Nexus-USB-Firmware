@@ -34,7 +34,7 @@ ERROR(ResultNotInitialized,1) ERROR(ResultResourceBusy,2) ERROR(ResultMediaChang
 ERROR(ResultOperationDenied,5) ERROR(ResultUnsupportedFilesystem,6) ERROR(ResultAlreadyInitialized,7)
 ERROR(ResultInterrupted,8) ERROR(ResultTransactionError,9) ERROR(ResultScsiCommandFailed,10) ERROR(ResultFileNotFound,11)
 ERROR(ResultInvalidParameter,12)
-ERROR(ResultMemAllocFailure,13)
+ERROR(ResultMemAllocFailure,13) ERROR(ResultGameImageUnsupported,14)
 #undef ERROR
 namespace impl{u64 UsbNowNs(){return os::now;}}
 }}
@@ -52,6 +52,7 @@ struct ExitBuilder{};template<class F>Exit<F>operator+(ExitBuilder,F f){return {
 #define JOIN_(a,b) a##b
 #define JOIN(a,b) JOIN_(a,b)
 #define ON_SCOPE_EXIT auto JOIN(exit_,__LINE__)=ExitBuilder{}+[&]()
+#include <stratosphere/usb/usb_package_reference.hpp>
 #include <stratosphere/usb/usb_sleep_core.hpp>
 #include <stratosphere/usb/usb_resume_marker.hpp>
 #include <stratosphere/usb/usb_sleep_diagnostics.hpp>
@@ -122,7 +123,7 @@ struct FakeDevice{
     int GetInterfaceId()const{return interface_id;}
     bool NeedsSystemSleepSync()const{return dirty;}
     void SetSystemPowerDeadline(u64 n){deadline=n;}
-    Result SynchronizeCacheForEject(u64 n){CHECK(n==deadline&&n>os::now);++syncs;*order+='S';if(!sync_result)dirty=false;return Result(sync_result);}
+    Result SynchronizeCacheForEject(u64 n,bool){CHECK(n==deadline&&n>os::now);++syncs;*order+='S';if(!sync_result)dirty=false;return Result(sync_result);}
     Result CaptureSleepFingerprint(u8*out,u64 lba,u64 limit,bool clean){CHECK(lba==64&&limit>os::now);++fingerprints;*order+='F';clean_reads.push_back(clean);
         if(fingerprint_failure_once){auto rc=fingerprint_failure_once;fingerprint_failure_once=0;return Result(rc);}
         if(fingerprint_result){return Result(fingerprint_result);}std::memcpy(out,fingerprint,64);return {};}
@@ -189,6 +190,38 @@ struct Status{State state=State::Ready;u64 partition_first_lba=64,media_generati
 struct Service{
     struct CacheProbe{unsigned clears{};void Clear(){++clears;}} cache_probe;
     CacheProbe* m_game_read_cache=&cache_probe;
+    // Exercise production invalidation against observable index and decoded-block
+    // state. The codec's separate random-access tests exercise its real data.
+    struct PackageCacheProbe {
+        unsigned entries[16]{}, preview{}, count{}, next{};
+        struct { bool valid{}; void Invalidate() { valid=false; } } scratch, solid_scratch;
+        void Clear() {
+#include "actual_package_cache_clear.hpp"
+        }
+        void Populate() { count=next=entries[0]=preview=1; scratch.valid=solid_scratch.valid=true; }
+        bool Empty() const {
+            return !count && !next && !preview && !entries[0] && !scratch.valid && !solid_scratch.valid;
+        }
+    } package_probe;
+    PackageCacheProbe *m_package_routes=&package_probe;
+    bool registered_reference{};
+    Result GetRawInfoLocked(const char *,volume::FileInfo *out) {
+        *out={registered_reference?sizeof(package_ref::Descriptor):8192,false};
+        return {};
+    }
+    Result ReadRawLocked(const char *,u64 at,void *out,size_t n,size_t *got) {
+        CHECK(at==0 && n==8 && registered_reference);
+        std::memcpy(out,package_ref::Magic,n);
+        *got=n;
+        return {};
+    }
+    void ClearReadCachesLocked() {
+#include "actual_service_ClearReadCachesLocked.hpp"
+    }
+    Result CheckPackageWriteLocked(const char *path) {
+#include "actual_service_CheckPackageWriteLocked.hpp"
+    }
+
     std::atomic<u32> m_waiting_game_reads{};
     bool m_checkpoint_pending{},m_checkpoint_valid{},m_read_only{},m_skip_checkpoint_on_next_mount{};
     struct {void NewGeneration(u64){}}m_eject;
@@ -621,4 +654,20 @@ static void FailedDiscoveryRestart(){
     Service waking;waking.FailSystemPower(Result(77));waking.m_resume_in_progress=true;
     CHECK(R_FAILED(waking.RestartAfterFailedSystemPower())&&!waking.generation_changes);
 }
-int main(){FailedDiscoveryRestart();NominalAndNoMedia();DrainAndWaiters();Faults();Reenumeration();CleanCheckpointAfterPortLoss();UnusableCheckpoints();std::printf("PASS %u actual storage sleep-service lifecycle and fault checks\n",checks);return 0;}
+static void PackageReferencesAfterWake() {
+    Service s;
+    s.package_probe.Populate();
+    CHECK(R_SUCCEEDED(s.PrepareSystemSleep()));
+    CHECK(R_SUCCEEDED(s.ResumeSystemSleep()));
+    CHECK(s.generation==7 && s.package_probe.Empty() && s.cache_probe.clears>0);
+
+    constexpr char registered[]="/registered/000000FA/0123456789abcdef0123456789abcdef.nca";
+    s.registered_reference=true;
+    u8 byte=0; size_t wrote=0;
+    CHECK(ResultOperationDenied::Includes(s.WriteFileAtGeneration(registered,0,&byte,1,&wrote,s.generation)));
+    CHECK(ResultOperationDenied::Includes(s.ResizeFileAtGeneration(registered,16,s.generation)));
+    CHECK(wrote==0 && s.status.state==State::Ready && !s.m_device.quarantined);
+    s.registered_reference=false;
+    CHECK(R_SUCCEEDED(s.WriteFileAtGeneration(registered,0,&byte,1,&wrote,s.generation)) && wrote==1);
+}
+int main(){PackageReferencesAfterWake();FailedDiscoveryRestart();NominalAndNoMedia();DrainAndWaiters();Faults();Reenumeration();CleanCheckpointAfterPortLoss();UnusableCheckpoints();std::printf("PASS %u actual storage sleep-service lifecycle and fault checks\n",checks);return 0;}

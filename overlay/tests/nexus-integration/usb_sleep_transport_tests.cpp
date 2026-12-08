@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <stratosphere/usb/usb_sleep_diagnostics.hpp>
 using u8=std::uint8_t; using u16=std::uint16_t; using u32=std::uint32_t; using u64=std::uint64_t;
 static unsigned checks;
 #define CHECK(x) do { ++checks; if(!(x)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x);std::exit(1);} } while(0)
@@ -29,7 +30,7 @@ namespace pause_diagnostics {enum class Stage{Command};struct Scope{template<cla
 namespace completion_diagnostics {struct CommandScope{template<class...T>CommandScope(T...){}void Finish(u32){}};}
 namespace io_diagnostics {inline std::atomic<u64> last_command_ns{};}
 namespace runtime_diagnostics {inline std::atomic<u64> ready_recovered{},ready_retries{};inline std::atomic<u32> last_sense_action{};}
-namespace sleep_diagnostics {inline std::atomic<u64> reset_attentions{},ready_retries{};}
+namespace sleep_diagnostics {inline SyncFailure captured; void RecordSyncFailure(const SyncFailure &value){captured=value;}}
 namespace command_health {enum class Phase {Startup,Live,Wake};inline std::atomic<bool> media_ready{true};}
 }}
 #define R_SUCCEEDED(r) ((r).GetValue()==0)
@@ -133,7 +134,7 @@ struct Device {
     Result CaptureWakeSerial(u8 out_digest[32],u8 descriptor_index,u64 deadline){
 #include "actual_capture_wake_serial.hpp"
     }
-    Result SynchronizeCacheForEject(u64 deadline_ns=0){
+    Result SynchronizeCacheForEject(u64 deadline_ns=0, bool sleep_prepare=true){
 #include "actual_sync_cache.hpp"
     }
 };
@@ -216,6 +217,34 @@ static void DirtyWriteTracking(){
         CHECK(R_SUCCEEDED(eject_clean.SynchronizeCacheForEject())&&eject_clean.cursor==1&&!eject_clean.m_unsynchronized_writes);
         Device sync_expired;sync_expired.m_transport=transport;sync_expired.m_unsynchronized_writes=true;
         CHECK(sync_expired.SynchronizeCacheForEject(os::now).value==8&&sync_expired.m_unsynchronized_writes&&!sync_expired.cursor);
+        for (bool valid : {true,false}) {
+            Device failed;failed.m_transport=transport;failed.m_unsynchronized_writes=true;
+            failed.script={{0x35,4}};
+            if (transport==Transport::Bot)
+                failed.script.push_back({3,0,5,0x20,0,static_cast<u8>(valid?0x70:0x71)});
+            else
+                failed.script.front().payload={static_cast<u8>(valid?0x72:0x73),5,0x20,0,0,0,0,0};
+            const auto deadline=os::now+3000000000ULL;
+            CHECK(failed.SynchronizeCacheForEject(deadline,false).value==(transport==Transport::Bot?4u:5u));
+            const auto diag=sleep_diagnostics::captured;
+            CHECK(failed.cursor==(transport==Transport::Bot?2u:1u)&&failed.m_unsynchronized_writes&&!failed.resets);
+            CHECK(diag.context==2 && diag.transport==(transport==Transport::Bot?1u:2u) && diag.elapsed==1000000 && diag.remaining==2999000000ULL);
+            CHECK(diag.sense==(valid?sleep_diagnostics::SyncSense::Current:sleep_diagnostics::SyncSense::Invalid));
+            if(valid)CHECK(diag.key==5 && diag.asc==0x20 && diag.ascq==0);
+            if(transport==Transport::Bot)CHECK(failed.deadlines[1]<=deadline && failed.deadlines[1]-diag.when<=250000000);
+        }
+        if(transport==Transport::Bot) {
+            Device no_budget;no_budget.m_transport=transport;no_budget.m_unsynchronized_writes=true;no_budget.script={{0x35,4}};
+            CHECK(no_budget.SynchronizeCacheForEject(os::now+1000000).value==4 && no_budget.cursor==1 &&
+                  sleep_diagnostics::captured.sense==sleep_diagnostics::SyncSense::Deadline && no_budget.m_unsynchronized_writes);
+            Device query_failed;query_failed.m_transport=transport;query_failed.m_unsynchronized_writes=true;query_failed.script={{0x35,4},{3,77}};
+            CHECK(query_failed.SynchronizeCacheForEject(os::now+3000000000ULL).value==4 && query_failed.cursor==2 &&
+                  sleep_diagnostics::captured.sense==sleep_diagnostics::SyncSense::QueryFailed && query_failed.m_unsynchronized_writes);
+            const auto previous=sleep_diagnostics::captured.when;
+            Device eject_failed;eject_failed.m_transport=transport;eject_failed.m_unsynchronized_writes=true;eject_failed.script={{0x35,4}};
+            CHECK(eject_failed.SynchronizeCacheForEject().value==4 && eject_failed.cursor==1 &&
+                  sleep_diagnostics::captured.when==previous && eject_failed.m_unsynchronized_writes);
+        }
     }
 }
 static void FreshSessionChecks() {

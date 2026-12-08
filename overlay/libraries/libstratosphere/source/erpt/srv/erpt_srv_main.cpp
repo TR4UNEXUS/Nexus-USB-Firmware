@@ -142,6 +142,10 @@ namespace ams::erpt::srv {
     }
 
     Result Initialize(u8 *mem, size_t mem_size) {
+        // Read once before serving requests. Missing or unknown values keep local reports.
+        u8 discard = 0;
+        const auto setting_size = settings::fwdbg::GetSettingsItemValue(&discard, sizeof(discard), "erpt", "discard_new_reports");
+        Reporter::SetDiscardNewReports(setting_size == sizeof(discard) && discard == 1);
         R_ABORT_UNLESS(time::Initialize());
 
         g_heap_handle = lmem::CreateExpHeap(mem, mem_size, lmem::CreateOption_ThreadSafe);

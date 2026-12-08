@@ -1,0 +1,95 @@
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
+#include <utility>
+using Result=int; using s32=int; using s64=int64_t;
+#define R_RETURN(x) return (x)
+#define R_THROW(x) return (x)
+#define R_SUCCEED() return 0
+#define R_SUCCEED_IF(x) if (x) return 0
+#define R_UNLESS(x, e) if (!(x)) return (e)
+#define R_TRY(x) do {int rc=(x); if(rc) return rc;} while(0)
+#define AMS_ASSERT(x) assert(x)
+#define AMS_UNUSED(...) (void)0
+namespace ncm::SystemProgramId { constexpr int Am=1; }
+bool paused, failed, ready;
+namespace usb_storage::system_power { bool IsBackgroundPaused(){return paused;} bool HasFailed(){return failed;} }
+bool IsUsbContentByteRouteReady(){return ready;}
+struct Client {int program_id; struct {bool enabled; bool IsProgramSpecific() const{return enabled;}} override_status;};
+bool forward(const Client& client) @AM_POLICY@
+
+namespace fs {
+int ResultAllocationMemoryFailedAllocateShared(){return 1;}
+int ResultAllocationMemoryFailedInNcaFileSystemDriverI(){return 2;}
+int ResultNcaBaseStorageOutOfRangeC(){return 4;}
+int ResultUnsupportedWriteForReadOnlyBlockCacheStorage(){return 3;}
+}
+struct MemoryResourceBufferHoldStorage {
+    bool valid;
+    MemoryResourceBufferHoldStorage(std::shared_ptr<int> source, size_t *limit, size_t bytes) : valid(bytes <= *limit) {assert(source);}
+    bool IsValid(){return valid;}
+};
+namespace fssystem {
+template<class T, class...Args> auto AllocateShared(Args&&...args){return std::make_shared<T>(std::forward<Args>(args)...);}
+}
+struct VerificationStorage { static constexpr size_t HashSize = 32; };
+int mount(size_t limit, int &slots, s64 hashes=1024, s64 data=4096){
+    size_t *m_allocator=&limit;
+    auto base_storage=std::make_shared<int>(1);
+    struct {int hash_block_size;} hash_data{4096};
+    struct {s64 size;} hash_region{hashes}, data_region{data};
+    @ALLOCATE@
+    slots=cache_blocks;
+    assert(cache_buffer_size==4096u*slots);
+    return 0;
+}
+namespace util {bool IsAligned(s64 n,int b){return n%b==0;}}
+struct Backing {int reads{},result{}; Result Read(s64,void *buf,size_t n){++reads;if(result)return result;memset(buf,7,n);return 0;}};
+struct Cache {
+    bool m_has_cache_blocks; int m_block_size=4; std::mutex m_mutex;
+    struct Node{char bytes[4];char *m_value=bytes;};
+    struct {
+        std::unique_ptr<Node> node=std::make_unique<Node>(); s64 key=-1;
+        bool FindValueAndUpdateMru(char **out,s64 k){if(k!=key)return false;*out=node->m_value;return true;}
+        auto PopLruNode(){return std::move(node);}
+        void PushMruNode(std::unique_ptr<Node> n,s64 k){node=std::move(n);key=k;}
+    } m_block_cache;
+    Backing *m_base_storage;
+    Cache(bool enabled, Backing &b):m_has_cache_blocks(enabled),m_base_storage(&b){}
+    Result read(s64 offset, void *buffer, size_t size) @CACHE_READ@
+    Result write(s64 offset, const void *buffer, size_t size) @CACHE_WRITE@
+};
+int config_value, config_size;
+namespace settings::fwdbg {
+size_t GetSettingsItemValue(unsigned char *value,size_t,const char *category,const char *key){
+    assert(!strcmp(category,"erpt") && !strcmp(key,"discard_new_reports"));*value=config_value;return config_size;
+}}
+struct Reporter{static inline bool enabled;static void SetDiscardNewReports(bool v){enabled=v;}};
+void read_setting(){unsigned char discard=0; @ERPT_SETTING@ }
+namespace util {int GenerateUuid(){return 123;}}
+struct ReportId{int uuid;}; int link_error, cleaned, commits;
+int LinkAttachments(ReportId owner,const int *,unsigned){assert(owner.uuid==123);return link_error;}
+struct JournalForAttachments{static int DeleteAttachments(ReportId owner){assert(owner.uuid==123);++cleaned;return 0;}};
+struct Journal{static int Commit(){++commits;return 0;}};
+int report(unsigned num_attachments){int *attachments=nullptr;if(Reporter::enabled) @ERPT_DISCARD@ return 9;}
+int main(){
+    for(int bits=0;bits<32;++bits){
+        Client client{bits&1,{bool(bits&2)}}; paused=bits&4;failed=bits&8;ready=bits&16;
+        assert(forward(client)==bool(client.program_id==1 && (paused||failed||(!client.override_status.enabled&&!ready))));
+    }
+    int slots=-1;assert(mount(9216,slots)==0&&slots==2);
+    assert(mount(9215,slots)==0&&slots==0);assert(mount(1024,slots)==0&&slots==0);assert(mount(1023,slots)==2);
+    assert(mount(9216,slots,32,4097)==4);assert(mount(9216,slots,33)==4);
+    for(bool enabled:{false,true}){
+        Backing base;Cache cache(enabled,base);char b[8]{};
+        assert(!cache.read(0,b,4)&&b[0]==7);assert(!cache.read(0,b,4));assert(base.reads==(enabled?1:2));
+        base.result=17;assert(cache.read(8,b,4)==17);assert(cache.read(0,b,8)==17);assert(cache.write(0,b,4)==3);
+    }
+    for(int v:{0,1,2,255})for(int size:{0,1,2}){config_value=v;config_size=size;read_setting();assert(Reporter::enabled==(v==1&&size==1));}
+    Reporter::enabled=false;assert(report(1)==9&&cleaned==0);
+    Reporter::enabled=true;assert(report(0)==0&&commits==0);assert(report(2)==0&&cleaned==1&&commits==1);
+    link_error=8;assert(report(2)==8&&cleaned==2&&commits==2);
+}

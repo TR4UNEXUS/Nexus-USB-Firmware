@@ -14,15 +14,24 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 #include <stratosphere.hpp>
+#include "boot_boot_reason.hpp"
 #include "boot_display.hpp"
 #include "boot_splash_screen.hpp"
 
 namespace ams::boot {
 
     void ShowSplashScreen() {
+        const auto boot_reason = GetBootReason();
+        if (boot_reason == spl::BootReason_AcOk || boot_reason == spl::BootReason_RtcAlarm2) {
+            return;
+        }
+
         InitializeDisplay();
-        if (ShowNexusSplash()) {
-            os::SleepThread(TimeSpan::FromSeconds(2));
+        {
+            /* Splash screen is shown for 2 seconds. */
+            if (ShowNexusSplash()) {
+                os::SleepThread(TimeSpan::FromSeconds(2));
+            }
         }
         FinalizeDisplay();
     }

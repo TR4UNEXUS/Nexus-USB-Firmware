@@ -65,12 +65,16 @@ def main():
                    'FailSystemPower', 'RestartAfterFailedSystemPower', 'CaptureRetainedInterface', 'CaptureSleepWitness', 'TryArmSleepCheckpoint',
                    'PrepareSystemSleep', 'VerifySleepMarker', 'RebindAfterSleep', 'CreateFileAtGeneration',
                    'ResizeFileAtGeneration', 'DeleteFileAtGeneration', 'RenameFileAtGeneration',
-                   'WriteFileAtGeneration', 'CreateDirectoryAtGeneration',
+                   'WriteFileAtGeneration', 'CreateDirectoryAtGeneration', 'ClearReadCachesLocked', 'CheckPackageWriteLocked',
                    'ReserveSystemWake', 'InvalidateFailedWake', 'ResumeSystemSleep', 'CompleteIoLocked']:
         start = re.search(r'    (?:Result|void|bool) Service::' + method + r'\(', storage_source).start()
         following = re.search(r'\n    (?:Result|void|bool) Service::', storage_source[start + 1:])
         text = storage_source[start:start + 1 + following.start()]
         (out / ('actual_service_' + method + '.hpp')).write_text(text[text.index('{') + 1:text.rfind('}')])
+    cache_start = storage_source.index('    struct Service::PackageRouteCache {')
+    clear_start = storage_source.index('        void Clear() {', cache_start)
+    clear_end = storage_source.index('\n        }', clear_start)
+    (out / 'actual_package_cache_clear.hpp').write_text(storage_source[storage_source.index('{', clear_start)+1:clear_end])
     start = storage_source.index('        bool ShouldDisconnectAfterIo(')
     end = storage_source.index('\n        }', start) + len('\n        }')
     (out / 'actual_io_fault_policy.hpp').write_text(storage_source[start:end])
@@ -95,7 +99,7 @@ def main():
     if missing:
         print('Pending independent fixtures:', ', '.join(missing))
     records = []
-    files = {source_path, storage_path, library / 'source/usb/usb_scsi_recovery.hpp', Path(__file__)}
+    files = {source_path, storage_path, library / 'include/stratosphere/usb/usb_package_reference.hpp', library / 'source/usb/usb_scsi_recovery.hpp', Path(__file__)}
     files.update(project / 'tests/nexus-integration' / name for name in jobs if (project / 'tests/nexus-integration' / name).exists())
     files.update(p for p in (library / 'include/stratosphere/usb/usb_wake_identity.hpp',
                             library / 'include/stratosphere/usb/usb_resume_marker.hpp',

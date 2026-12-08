@@ -1,4 +1,3 @@
-namespace ams::ncm {Result CreateUsbRoutingBackup(){return CheckpointUsbRoutingBackup();}}
 using namespace ams;using namespace ams::ncm;
 static unsigned scenarios;
 static void Reset(){fake::Reset();diagnostic={0x3344584e,1,0,0,0xffffffff,0,0,0,0};last_result=0;
@@ -36,5 +35,37 @@ int main(){
  Reset();fake::saved.erase(Marker);fake::saved["#nx-usb-backup:/foreign.bin"]={2};retained=fake::saved;Bad();assert(fake::saved==retained);
  Reset();retained=fake::saved;fake::on_flush=[](){fake::sd[Paths[0]].back()=5;};Bad();assert(diagnostic.stage==10&&fake::saved==retained&&!fake::commits);
  for(u32 stage:{13u,14u,15u}){Reset();RecordUsbRoutingBackupPreflightFailure(stage,Result(0x456));UsbRoutingBackupDiagnostic info{};assert(R_SUCCEEDED(QueryUsbRoutingBackupDiagnostic(&info)));assert(info.stage==stage&&info.result==0x456&&info.attempts==1&&!fake::commits);++scenarios;}
+ Reset();RecordUsbRoutingBackupPreflightFailure(15,ResultInvalidOperation(),2,{UsbMapIssue::MissingProgramLocation,4,0x100,0,0});
+ UsbRoutingBackupDetail extended{};UsbRoutingBackupDiagnostic legacy{};
+ assert(R_SUCCEEDED(QueryUsbRoutingBackupDetail(&extended)) && R_SUCCEEDED(QueryUsbRoutingBackupDiagnostic(&legacy)));
+ assert(!memcmp(&legacy,&extended.base,sizeof(legacy)) && extended.base.index==2 && extended.map.program_id==0x100 && extended.map.row==4 && extended.map.reason==UsbMapIssue::MissingProgramLocation);
+ Good();assert(R_SUCCEEDED(QueryUsbRoutingBackupDetail(&extended)) && extended.base.stage==0 && extended.map.reason==UsbMapIssue::None && extended.map.row==0xffffffff);
+ for(unsigned issue=1;issue<=11;issue++){
+   Reset();input={};g_title_map_scratch[0]={0x123};g_title_content_map_scratch[0]={0x123,10,20,30};
+   auto& route=g_title_content_map_scratch[0];
+   switch(issue){
+     case 1:input.title_map=false;break;
+     case 2:input.routes=false;break;
+     case 3:input.load_locations=0x456;break;
+     case 4:input.route_count=0;break;
+     case 5:route.program_id++;break;
+     case 6:route.meta_content_id=0;break;
+     case 7:route.control_content_id=0;break;
+     case 8:route.program_content_id=0;break;
+     default:input.missing_location=(issue-8)*10;break;
+   }
+   const auto before=fake::saved;
+   assert(R_FAILED(CreateUsbRoutingBackup()) && R_SUCCEEDED(QueryUsbRoutingBackupDetail(&extended)));
+   assert(extended.base.stage==15 && extended.base.index==(issue==1 ? 0u : issue==3||issue>=9 ? 2u : 1u));
+   assert(extended.map.reason==static_cast<UsbMapIssue>(issue) && fake::saved==before && !fake::commits);
+   if(issue>=5)assert(extended.map.program_id==0x123 && extended.map.row==0);
+   if(issue==4)assert(extended.map.expected_count==1 && extended.map.actual_count==0);
+   ++scenarios;
+ }
+ UsbRoutingBackupDetail wire{};
+ assert(R_SUCCEEDED(GetUsbBackupDiagnostic({&wire,sizeof(wire)})) && !memcmp(&wire,&extended,sizeof(wire)));
+ assert(R_SUCCEEDED(GetUsbBackupDiagnostic({&legacy,sizeof(legacy)})) && !memcmp(&legacy,&wire.base,sizeof(legacy)));
+ assert(R_FAILED(GetUsbBackupDiagnostic({nullptr,sizeof(wire)})));
+ for(size_t size : {0u,47u,49u,71u,73u})assert(R_FAILED(GetUsbBackupDiagnostic({&wire,size})));
  std::printf("PASS: %u backup scenarios, %d injected filesystem failures; actual production transaction, archive fallback, ownership and ABI checks.\n",scenarios,faults);
 }

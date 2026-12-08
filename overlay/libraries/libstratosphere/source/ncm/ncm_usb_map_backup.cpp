@@ -28,7 +28,9 @@ static_assert(sizeof(Header) == 176);
 constinit os::SdkMutex mutex;
 u32 last_result{};
 UsbRoutingBackupDiagnostic diagnostic{0x3344584e, 1, 0, 0, 0xffffffff, 0, 0, 0, 0};
+UsbMapFailure map_failure{};
 void Step(u32 stage, u32 index=0xffffffff, u64 expected=0, u64 actual=0) {
+    map_failure={};
     diagnostic.stage=stage; diagnostic.index=index;
     diagnostic.expected=expected; diagnostic.actual=actual;
 }
@@ -316,9 +318,16 @@ Result QueryUsbRoutingBackupDiagnostic(UsbRoutingBackupDiagnostic *out) {
     R_UNLESS(out, fs::ResultInvalidArgument());
     std::scoped_lock lock(mutex); *out=diagnostic; R_SUCCEED();
 }
-void RecordUsbRoutingBackupPreflightFailure(u32 stage, Result result) {
+Result QueryUsbRoutingBackupDetail(UsbRoutingBackupDetail *out) {
+    R_UNLESS(out, fs::ResultInvalidArgument());
     std::scoped_lock lock(mutex);
-    ++diagnostic.attempts; Step(stage);
+    *out = {diagnostic, map_failure};
+    R_SUCCEED();
+}
+void RecordUsbRoutingBackupPreflightFailure(u32 stage, Result result, u32 index, UsbMapFailure map) {
+    std::scoped_lock lock(mutex);
+    ++diagnostic.attempts; Step(stage,index);
+    map_failure=map;
     diagnostic.result=last_result=result.GetValue();
 }
 Result QueryUsbRoutingBackup(UsbRoutingBackupStatus *out) {

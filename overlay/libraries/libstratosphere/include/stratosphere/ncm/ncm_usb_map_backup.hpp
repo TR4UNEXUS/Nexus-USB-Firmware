@@ -14,8 +14,22 @@ struct UsbRoutingBackupDiagnostic {
   u64 expected, actual, attempts;
 };
 static_assert(sizeof(UsbRoutingBackupDiagnostic) == 48);
+enum class UsbMapIssue : u32 {
+    None, TitleMap, TitleContentMap, Locations, CountMismatch, MissingTitleRoute,
+    EmptyMetaId, EmptyControlId, EmptyProgramId,
+    MissingMetaLocation, MissingControlLocation, MissingProgramLocation
+};
+struct UsbMapFailure {
+    UsbMapIssue reason{};
+    u32 row{0xffffffff};
+    u64 program_id{};
+    u32 expected_count{}, actual_count{};
+};
+struct UsbRoutingBackupDetail { UsbRoutingBackupDiagnostic base; UsbMapFailure map; };
+static_assert(sizeof(UsbRoutingBackupDetail) == 72 && offsetof(UsbRoutingBackupDetail, map) == 48);
 Result QueryUsbRoutingBackupDiagnostic(UsbRoutingBackupDiagnostic *out);
-void RecordUsbRoutingBackupPreflightFailure(u32 stage, Result result);
+Result QueryUsbRoutingBackupDetail(UsbRoutingBackupDetail *out);
+void RecordUsbRoutingBackupPreflightFailure(u32 stage, Result result, u32 index=0xffffffff, UsbMapFailure map={});
 // Private commands 65034 query, 65035 checkpoint, 65036 read. Restore is
 // performed by Manager's existing checked journal/rollback workflow.
 Result QueryUsbRoutingBackup(UsbRoutingBackupStatus *out);

@@ -1,6 +1,8 @@
 # Nexus USB Firmware
 
-USB storage, game-content routing, registration, database and Loader integration for **Nexus Atmosphere 1.12.2 NX1**, with **Switch system version 23.5.0** support. This repository also contains **Nexus USB Content 1.3.3**, the drive information and safe-eject overlay.
+USB storage, game-content routing, registration, database and Loader integration for **Nexus Atmosphere 1.12.2 NX4**, with **Switch system version 23.5.0** support. This repository also contains **Nexus USB Content 1.3.3**, the drive information and safe-eject overlay.
+
+NX4 adds SMB and NFS Direct Play, with HOME links on microSD or USB. The [network reader](overlay/companions/network-direct-play-reader) includes its build instructions.
 
 ## What's included
 
@@ -15,7 +17,7 @@ USB storage, game-content routing, registration, database and Loader integration
 
 ## How it fits together
 
-USB support spans several Atmosphere modules. This is a source overlay on the exact [Nexus Atmosphere](https://github.com/TR4UNEXUS/Nexus-Atmosphere) commit recorded in `base.json`, not a standalone USB-driver KIP. The preparation tool checks out that base and applies the source here. All three NX1 packs need the matching core and separate Nexus Loader.
+USB support spans several Atmosphere modules. This is a source overlay on the exact [Nexus Atmosphere](https://github.com/TR4UNEXUS/Nexus-Atmosphere) commit recorded in `base.json`, not a standalone USB-driver KIP. The preparation tool checks out that base and applies the source here. All three NX4 packs need the matching core and separate Nexus Loader.
 
 | Folder | Purpose |
 | --- | --- |

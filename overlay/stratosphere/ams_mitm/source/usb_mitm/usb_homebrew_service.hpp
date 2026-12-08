@@ -46,6 +46,8 @@ namespace ams::mitm::usb_storage {
     };
 
     static_assert(sizeof(HomebrewServiceStatus) == 0x10);
+    static_assert(offsetof(HomebrewServiceStatus, reserved) == 3);
+    static_assert(offsetof(HomebrewServiceStatus, media_generation) == 8);
     static_assert(sizeof(HomebrewDirectoryEntry) == 0x110);
 
 }
@@ -77,6 +79,8 @@ namespace ams::mitm::usb_storage {
     AMS_SF_METHOD_INFO(C, H, ams::usb::content::CommandId_Start, Result, Start,          (),                                                                                                         ()) \
     AMS_SF_METHOD_INFO(C, H, ams::usb::content::CommandId_GetStorageStatus, Result, GetStorageStatus, (sf::Out<ams::usb::storage::Status> out),                                                                  (out)) \
     AMS_SF_METHOD_INFO(C, H, ams::usb::content::CommandId_GetFileInfo, Result, GetFileInfo,      (sf::Out<ams::usb::volume::FileInfo> out, const sf::InBuffer &path, ams::usb::content::GenerationRequest request), (out, path, request)) \
+    AMS_SF_METHOD_INFO(C, H, 93, Result, ReadRegisteredPackagePath, (const sf::OutBuffer &out, const sf::InBuffer &path, ams::usb::content::GenerationRequest request), (out, path, request)) \
+    AMS_SF_METHOD_INFO(C, H, 92, Result, ReadPackagePreview,         (sf::Out<u64> out_read, const sf::OutBuffer &out, const sf::InBuffer &descriptor, ams::usb::content::IoRequest request), (out_read, out, descriptor, request)) \
     AMS_SF_METHOD_INFO(C, H, ams::usb::content::CommandId_ReadFile, Result, ReadFile,         (sf::Out<u64> out_read, const sf::OutBuffer &out, const sf::InBuffer &path, ams::usb::content::IoRequest request), (out_read, out, path, request)) \
     AMS_SF_METHOD_INFO(C, H, ams::usb::content::CommandId_ReadDirectory, Result, ReadContentDirectory, (sf::Out<u64> out_count, const sf::OutBuffer &out, const sf::InBuffer &path, ams::usb::content::DirectoryRequest request), (out_count, out, path, request)) \
     AMS_SF_METHOD_INFO(C, H, ams::usb::content::CommandId_GetSpaceSize, Result, GetSpaceSize,      (sf::Out<ams::usb::content::SpaceInfo> out),                                                              (out)) \
@@ -141,6 +145,8 @@ namespace ams::mitm::usb_storage {
             Result ReadDirectory(sf::Out<u32> out_count, const sf::OutBuffer &out, const sf::InBuffer &path, u32 skip_entries);
             Result GetStorageStatus(sf::Out<ams::usb::storage::Status> out);
             Result GetFileInfo(sf::Out<ams::usb::volume::FileInfo> out, const sf::InBuffer &path, ams::usb::content::GenerationRequest request);
+            Result ReadRegisteredPackagePath(const sf::OutBuffer &out, const sf::InBuffer &path, ams::usb::content::GenerationRequest request);
+            Result ReadPackagePreview(sf::Out<u64> out_read, const sf::OutBuffer &out, const sf::InBuffer &descriptor, ams::usb::content::IoRequest request);
             Result ReadFile(sf::Out<u64> out_read, const sf::OutBuffer &out, const sf::InBuffer &path, ams::usb::content::IoRequest request);
             Result ReadContentDirectory(sf::Out<u64> out_count, const sf::OutBuffer &out, const sf::InBuffer &path, ams::usb::content::DirectoryRequest request);
             Result GetSpaceSize(sf::Out<ams::usb::content::SpaceInfo> out);

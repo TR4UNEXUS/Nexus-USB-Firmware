@@ -132,7 +132,7 @@ namespace ams::usb::mass_storage {
 
             Result TestUnitReady();
             Result KeepAlive();
-            Result SynchronizeCacheForEject(u64 deadline_ns = 0);
+            Result SynchronizeCacheForEject(u64 deadline_ns = 0, bool sleep_prepare = true);
             void SetSystemPowerDeadline(u64 deadline) { m_system_power_deadline = deadline; }
             bool NeedsSystemSleepSync() const { return m_unsynchronized_writes; }
             Result CaptureSleepFingerprint(u8 *out_hashes, u64 partition_lba, u64 deadline, bool clean_resume);

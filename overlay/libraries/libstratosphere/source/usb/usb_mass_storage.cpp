@@ -39,6 +39,21 @@
 
 #if defined(ATMOSPHERE_OS_HORIZON)
 
+namespace ams::usb::sleep_diagnostics {
+    namespace {
+        constinit os::SdkMutex sync_mutex;
+        SyncFailure last_sync_failure{};
+    }
+    void RecordSyncFailure(const SyncFailure &value) {
+        std::scoped_lock lock(sync_mutex);
+        last_sync_failure = value;
+    }
+    SyncFailure LastSyncFailure() {
+        std::scoped_lock lock(sync_mutex);
+        return last_sync_failure;
+    }
+}
+
 namespace ams::usb::mass_storage {
 
     namespace {
@@ -921,7 +936,7 @@ namespace ams::usb::mass_storage {
         R_SUCCEED();
     }
 
-    Result Device::SynchronizeCacheForEject(u64 deadline_ns) {
+    Result Device::SynchronizeCacheForEject(u64 deadline_ns, bool sleep_prepare) {
         R_UNLESS(m_is_initialized && !m_keep_alive_failed, usb::ResultNotInitialized());
         // SBC SYNCHRONIZE CACHE(10), IMMED=0, SYNC_NV=0, LBA=0, length=0:
         // complete the entire cache to media. Never infer success from TUR,
@@ -929,13 +944,44 @@ namespace ams::usb::mass_storage {
         u8 command[10]{}; command[0]=0x35;
         u32 transferred=0;
         completion_diagnostics::CommandScope completion_timer(0, command[0], NEXUS_USB_COMPLETION_SOURCE_SYNC, command, sizeof(command));
-        const u64 deadline=deadline_ns ? deadline_ns : impl::UsbNowNs()+10000000000ULL;
-        const auto result=m_transport==Transport::Uas
-            ? ExecuteCommandUasOnce(command,sizeof(command),DataDirection::None,nullptr,0,&transferred,deadline)
+        const u64 start=impl::UsbNowNs();
+        const u64 deadline=deadline_ns ? deadline_ns : start+10000000000ULL;
+        u32 sense_size{};
+        const auto response=m_transport==Transport::Uas
+            ? ExecuteCommandUasOnce(command,sizeof(command),DataDirection::None,nullptr,0,&transferred,deadline,
+                                    deadline_ns ? &sense_size : nullptr)
             : ExecuteCommandOnce(command,sizeof(command),DataDirection::None,nullptr,0,&transferred,deadline);
+        // This UAS flush has always returned TransactionError for a failed status IU.
+        // Obtaining extra sense from that IU must not change callers' failure policy.
+        const Result result=m_transport==Transport::Uas && sense_size && usb::ResultScsiCommandFailed::Includes(response)
+            ? usb::ResultTransactionError() : response;
         const Result completion_result = R_SUCCEEDED(result) && transferred != 0 ? usb::ResultTransactionError() : result;
         completion_timer.Finish(completion_result.GetValue());
         RecordCommandResult(command[0],result,m_wake_read_only ? command_health::Phase::Wake : !command_health::media_ready.load() ? command_health::Phase::Startup : command_health::Phase::Live);
+        if (deadline_ns && R_FAILED(completion_result)) {
+            using namespace sleep_diagnostics;
+            const u64 end=impl::UsbNowNs();
+            SyncFailure failure{end, end-start, end < deadline ? deadline-end : 0, completion_result.GetValue(),
+                                m_transport==Transport::Uas ? 2u : 1u, sleep_prepare ? 1u : 2u};
+            if (usb::ResultScsiCommandFailed::Includes(response)) {
+                if (m_transport==Transport::Uas) {
+                    // Only the validated, matching status IU for this command.
+                    failure.sense=ReadCurrentSense(m_status_buffer+16,sense_size,failure) ? SyncSense::Current : SyncSense::Invalid;
+                } else if (end >= deadline) {
+                    failure.sense=SyncSense::Deadline;
+                } else {
+                    // Read sense once after a valid failed CSW, within the original deadline.
+                    const u64 query_deadline=end+std::min<u64>(deadline-end,250'000'000ULL);
+                    u8 sense[6]{}; sense[0]=ScsiRequestSense; sense[4]=MaxSenseDataSize;
+                    std::memset(m_data_buffer,0,MaxSenseDataSize);
+                    const auto query=ExecuteCommandOnce(sense,sizeof(sense),DataDirection::In,m_data_buffer,
+                                                        MaxSenseDataSize,&sense_size,query_deadline);
+                    failure.sense=R_FAILED(query) ? SyncSense::QueryFailed :
+                        (sense_size<=MaxSenseDataSize && ReadCurrentSense(m_data_buffer,sense_size,failure) ? SyncSense::Current : SyncSense::Invalid);
+                }
+            }
+            RecordSyncFailure(failure);
+        }
         R_TRY(result);
         R_UNLESS(transferred==0,usb::ResultTransactionError());
         m_unsynchronized_writes=false;

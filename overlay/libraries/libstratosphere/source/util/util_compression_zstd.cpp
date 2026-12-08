@@ -24,6 +24,8 @@
 #include "zstd.inc"
 #pragma GCC diagnostic pop
 
+#include "usb_package_codec.inc"
+
 namespace ams::util {
 
     size_t CompressZstd(void *dst, size_t dst_size, const void *src, size_t src_size) {

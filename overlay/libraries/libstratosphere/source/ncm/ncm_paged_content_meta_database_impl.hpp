@@ -28,7 +28,6 @@ namespace ams::ncm {
             Result OpenReader(Reader *out, const ContentMetaKey &key);
             Result GetApplicationId(util::optional<ApplicationId> *out, const RecordRef &record);
             Result GetContentInfoImpl(ContentInfo *out, const ContentMetaKey &key, ContentType type, util::optional<u8> id_offset);
-            Result GetRegisteredUsbIds(ContentId *meta, ContentId *control, ContentId *program, const ContentMetaKey &key);
         public:
             explicit PagedContentMetaDatabaseImpl(StorageId storage_id) : ContentMetaDatabaseImplBase(nullptr), m_storage_id(storage_id) { /* ... */ }
             Result Initialize(const char *root, const char *mount, fs::SaveDataSpaceId space, u64 save_id);

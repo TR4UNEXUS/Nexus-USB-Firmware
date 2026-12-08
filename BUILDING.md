@@ -1,6 +1,6 @@
 # Building the USB integration
 
-This source targets Nexus Atmosphere 1.12.2 NX1 and Switch system version 23.5.0. Install the Linux/WSL toolchain described in the [pinned core's build guide](https://github.com/TR4UNEXUS/Nexus-Atmosphere/blob/941fda1145e3c181e1b7a59edb9c8b16e8be846e/BUILDING.md): devkitPro devkitA64/devkitARM, libnx, deko3d, Switch tools, Make, Git and Python 3. The release used GCC 15.2.0 for both ARM toolchains.
+This source targets Nexus Atmosphere 1.12.2 NX4 and Switch system version 23.5.0. Install the Linux/WSL toolchain described in the [pinned core's build guide](https://github.com/TR4UNEXUS/Nexus-Atmosphere/blob/d47e4e722ff455a8bf8b586710e92ecb870d2268/BUILDING.md): devkitPro devkitA64/devkitARM, libnx, deko3d, Switch tools, Make, Git and Python 3. The release used GCC 15.2.0 for both ARM toolchains.
 
 ```sh
 git clone https://github.com/TR4UNEXUS/Nexus-USB-Firmware.git
@@ -22,7 +22,7 @@ The core target also builds the independent Nexus Loader. Package `fusee/out/nin
 
 Both HOC and No-HOC need the same matching Nexus core and Loader. HOC is now separate: the HOC pack adds the unmodified upstream HOC 2.6.1 release and its supporting files. Do not build an old combined HOC Loader from `optional`. Keep the Nexus boot entry when updating HOC and use a version compatible with your system firmware. See the prepared core's `BUILDING.md` for exact Hekate entries and dependency versions.
 
-The three NX1 packs load these files through their CFW (emuMMC) and CFW (sysMMC) entries:
+The three NX4 packs load these files through their CFW (emuMMC) and CFW (sysMMC) entries:
 
 ```ini
 pkg3=atmosphere/package3

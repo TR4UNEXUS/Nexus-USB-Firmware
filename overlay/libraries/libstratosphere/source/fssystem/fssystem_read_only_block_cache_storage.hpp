@@ -29,13 +29,13 @@ namespace ams::fssystem {
             BlockCache m_block_cache;
             std::shared_ptr<fs::IStorage> m_base_storage;
             s32 m_block_size;
+            bool m_has_cache_blocks;
         public:
             ReadOnlyBlockCacheStorage(std::shared_ptr<fs::IStorage> bs, s32 bsz, char *buf, size_t buf_size, s32 cache_block_count) : m_mutex(), m_block_cache(), m_base_storage(std::move(bs)), m_block_size(bsz) {
                 /* Validate preconditions. */
-                AMS_ASSERT(buf_size >= static_cast<size_t>(m_block_size));
                 AMS_ASSERT(util::IsPowerOfTwo(m_block_size));
-                AMS_ASSERT(cache_block_count > 0);
-                AMS_ASSERT(buf_size >= static_cast<size_t>(m_block_size * cache_block_count));
+                AMS_ASSERT(cache_block_count >= 0);
+                AMS_ASSERT(buf_size >= static_cast<size_t>(m_block_size) * cache_block_count);
                 AMS_UNUSED(buf_size);
 
                 /* Create a node for each cache block. */
@@ -47,6 +47,7 @@ namespace ams::fssystem {
                         m_block_cache.PushMruNode(std::move(node), -1);
                     }
                 }
+                m_has_cache_blocks = !m_block_cache.IsEmpty();
             }
 
             ~ReadOnlyBlockCacheStorage() {
@@ -58,7 +59,7 @@ namespace ams::fssystem {
                 AMS_ASSERT(util::IsAligned(offset, m_block_size));
                 AMS_ASSERT(util::IsAligned(size,   m_block_size));
 
-                if (size == static_cast<size_t>(m_block_size)) {
+                if (m_has_cache_blocks && size == static_cast<size_t>(m_block_size)) {
                     char *cached_buffer = nullptr;
 
                     /* Try to find a cached copy of the data. */

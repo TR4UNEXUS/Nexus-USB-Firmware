@@ -22,6 +22,7 @@ namespace ams::erpt::srv {
     class Reporter {
         private:
             static bool s_redirect_new_reports;
+            static bool s_discard_new_reports;
             static char s_serial_number[24];
             static util::optional<os::Tick> s_application_launch_time;
             static util::optional<os::Tick> s_awake_time;
@@ -53,6 +54,7 @@ namespace ams::erpt::srv {
             static void UnregisterRunningApplicationInfo();
 
             static void SetRedirectNewReportsToSdCard(bool en) { s_redirect_new_reports = en; }
+            static void SetDiscardNewReports(bool en) { s_discard_new_reports = en; }
         private:
             static Result SubmitReportContexts(const ReportId &report_id, ReportType type, Result ctx_result, std::unique_ptr<ContextRecord> record, const time::PosixTime &user_timestamp, const time::PosixTime &network_timestamp, erpt::CreateReportOptionFlagSet flags);
         public:

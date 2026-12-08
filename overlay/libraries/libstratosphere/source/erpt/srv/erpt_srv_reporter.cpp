@@ -25,6 +25,7 @@
 namespace ams::erpt::srv {
 
     constinit bool Reporter::s_redirect_new_reports    = true;
+    constinit bool Reporter::s_discard_new_reports     = false;
     constinit char Reporter::s_serial_number[24]       = "Unknown";
     constinit util::optional<os::Tick> Reporter::s_application_launch_time;
     constinit util::optional<os::Tick> Reporter::s_awake_time;
@@ -569,10 +570,21 @@ namespace ams::erpt::srv {
         }
 
         /* Save syslog report, if required. */
-        SaveSyslogReportIfRequired(ctx, report_id);
+        if (!s_discard_new_reports) SaveSyslogReportIfRequired(ctx, report_id);
 
         /* Submit report contexts. */
         R_TRY(SubmitReportContexts(report_id, type, ctx_result, std::move(record), timestamp_user, timestamp_network, flags));
+
+        // Consume only attachments submitted for this new report. A caller can
+        // supply a report ID, so use a fresh owner for this transient cleanup.
+        if (s_discard_new_reports) {
+            R_SUCCEED_IF(num_attachments == 0);
+            const ReportId owner{ .uuid = util::GenerateUuid() };
+            const Result linked = LinkAttachments(owner, attachments, num_attachments);
+            R_TRY(JournalForAttachments::DeleteAttachments(owner));
+            R_TRY(Journal::Commit());
+            R_RETURN(linked);
+        }
 
         /* Link attachments to the report. */
         R_TRY(LinkAttachments(report_id, attachments, num_attachments));

@@ -26,6 +26,9 @@
 #include <stratosphere/usb/usb_reader_startup_profile.hpp>
 #include <stratosphere/usb/usb_interface_recovery.hpp>
 #include <stratosphere/usb/usb_sleep_diagnostics.hpp>
+#include <stratosphere/usb/usb_package_blocks.hpp>
+#include <stratosphere/usb/usb_package_solid.hpp>
+#include <stratosphere/usb/usb_package_codec.hpp>
 #include "usb_keep_alive.hpp"
 #include "usb_startup.hpp"
 
@@ -33,6 +36,7 @@
 #include "usb_reader_discovery.hpp"
 
 namespace ams::usb::storage {
+#include "usb_network_reader.inc"
 
     namespace {
 
@@ -51,6 +55,7 @@ namespace ams::usb::storage {
              * has a changed generation; do not disconnect the new media too. */
             return R_FAILED(result)
                 && !usb::ResultFileNotFound::Includes(result)
+                && !usb::ResultGameImageUnsupported::Includes(result)
                 && !usb::ResultAlreadyInitialized::Includes(result)
                 && !usb::ResultResourceBusy::Includes(result)
                 && !usb::ResultOperationDenied::Includes(result)
@@ -59,6 +64,272 @@ namespace ams::usb::storage {
                 && !usb::ResultMediaChanged::Includes(result);
         }
 
+    }
+
+
+    struct Service::PackageRoute {
+        char registered[package_ref::RegisteredPathLength + 1]{};
+        package_ref::Descriptor descriptor{};
+        std::unique_ptr<package_blocks::Index> blocks;
+        std::unique_ptr<package_solid::Index> solid;
+        package_ref::SolidIndexPath index_path{};
+    };
+
+    struct Service::PackageRouteCache {
+        PackageRoute entries[16];
+        PackageRoute preview;
+        package_blocks::Scratch scratch;
+        package_solid::Scratch solid_scratch;
+        std::unique_ptr<u64[]> codec_workspace;
+        unsigned next{};
+        unsigned count{};
+        u64 generation{};
+
+        void Clear() {
+            count = next = 0;
+            scratch.Invalidate();
+            solid_scratch.Invalidate();
+            preview = {};
+            for (auto &entry : entries) entry = {};
+        }
+    };
+
+    void Service::ClearReadCachesLocked() {
+        if (m_game_read_cache) m_game_read_cache->Clear();
+        if (m_package_routes) m_package_routes->Clear();
+    }
+
+    Result Service::GetRawInfoLocked(const char *path, volume::FileInfo *out) {
+        u8 key[32]; if(NetworkKey(path,key)) R_RETURN(NetworkInfo(key,out));
+        if (m_writable_ready) R_RETURN(m_writable_volume.GetFileInfo(path, out));
+        if (m_filesystem_type == FileSystemType::Fat32) R_RETURN(m_fat32_volume.GetFileInfo(path, out));
+        if (m_filesystem_type == FileSystemType::ExFat) R_RETURN(m_exfat_volume.GetFileInfo(path, out));
+        R_THROW(usb::ResultNotInitialized());
+    }
+
+    Result Service::ReadRawLocked(const char *path, u64 offset, void *buffer, size_t size, size_t *out) {
+        u8 key[32]; if(NetworkKey(path,key)) R_RETURN(NetworkRead(key,offset,buffer,size,out));
+        if (m_writable_ready) R_RETURN(m_writable_volume.ReadFile(path, offset, buffer, size, out));
+        if (m_filesystem_type == FileSystemType::Fat32) R_RETURN(m_fat32_volume.ReadFile(path, offset, buffer, size, out));
+        if (m_filesystem_type == FileSystemType::ExFat) R_RETURN(m_exfat_volume.ReadFile(path, offset, buffer, size, out));
+        R_THROW(usb::ResultNotInitialized());
+    }
+
+    Result Service::EnsurePackageCacheLocked() {
+        if (!m_package_routes) m_package_routes = new (std::nothrow) PackageRouteCache;
+        R_UNLESS(m_package_routes, usb::ResultMemAllocFailure());
+        u64 generation{};
+        R_TRY(GetMediaGeneration(&generation));
+        if (m_package_routes->generation != generation) {
+            m_package_routes->Clear();
+            m_package_routes->generation = generation;
+        }
+        R_SUCCEED();
+    }
+
+    Result Service::ValidatePackageLocked(PackageRoute &out, const package_ref::Descriptor &descriptor) {
+        volume::FileInfo backing{};
+        R_TRY(GetRawInfoLocked(descriptor.path, &backing));
+        R_UNLESS(!backing.directory && backing.size == descriptor.package_size, usb::ResultFileNotFound());
+        Result io = ResultSuccess();
+        auto read = [&](u64 offset, void *dest, size_t bytes) {
+            size_t got{};
+            io = ReadRawLocked(descriptor.path, offset, dest, bytes, &got);
+            return R_SUCCEEDED(io) && got == bytes;
+        };
+        package_ref::Range stored{};
+        const bool valid = package_ref::ValidateContainer(descriptor, read, &stored);
+        R_TRY(io);
+        R_UNLESS(valid, usb::ResultFileNotFound());
+
+        std::unique_ptr<package_blocks::Index> index;
+        std::unique_ptr<package_solid::Index> solid;
+        package_ref::SolidIndexPath side_path{};
+        if (descriptor.version == 2) {
+            index.reset(new (std::nothrow) package_blocks::Index);
+            R_UNLESS(index, usb::ResultMemAllocFailure());
+            const auto rc = index->Open(stored.start, stored.size, descriptor.size, read);
+            R_TRY(io);
+            R_UNLESS(rc != package_blocks::Outcome::NoMemory, usb::ResultMemAllocFailure());
+            R_UNLESS(rc == package_blocks::Outcome::Ok, usb::ResultGameImageUnsupported());
+        } else if (descriptor.version == 3) {
+            package_ref::FormatSolidIndexPath(side_path, descriptor);
+            volume::FileInfo side_info{};
+            R_TRY(GetRawInfoLocked(side_path, &side_info));
+            R_UNLESS(!side_info.directory && side_info.size > 0, usb::ResultGameImageUnsupported());
+            const auto side = [&](u64 offset, void *dest, size_t bytes) {
+                if (offset > side_info.size || bytes > side_info.size - offset) return false;
+                size_t got{};
+                io = ReadRawLocked(side_path, offset, dest, bytes, &got);
+                return R_SUCCEEDED(io) && got == bytes;
+            };
+            solid.reset(new (std::nothrow) package_solid::Index);
+            R_UNLESS(solid, usb::ResultMemAllocFailure());
+            const auto rc = solid->Open(stored.start, stored.size, descriptor.size, side_info.size, descriptor.content_id, read, side);
+            R_TRY(io);
+            R_UNLESS(rc != package_blocks::Outcome::NoMemory, usb::ResultMemAllocFailure());
+            R_UNLESS(rc == package_blocks::Outcome::Ok, usb::ResultGameImageUnsupported());
+        }
+        // Cached decoded blocks hold an index identity; invalidate before replacing one.
+        m_package_routes->scratch.Invalidate();
+        m_package_routes->solid_scratch.Invalidate();
+        out.blocks = std::move(index);
+        out.solid = std::move(solid);
+        std::memcpy(out.index_path, side_path, sizeof(side_path));
+        out.descriptor = descriptor;
+        R_SUCCEED();
+    }
+
+    Result Service::ReadPackageLocked(PackageRoute &route, u64 offset, void *data, size_t size, size_t *out) {
+        *out = 0;
+        const auto &d=route.descriptor;
+        R_UNLESS(offset <= d.size, usb::ResultInvalidParameter());
+        size=static_cast<size_t>(std::min<u64>(size,d.size-offset));
+        R_SUCCEED_IF(!size);
+        if (!route.blocks && !route.solid) R_RETURN(ReadRawLocked(d.path, d.offset+offset, data, size, out));
+
+        Result io = ResultSuccess();
+        auto read = [&](u64 at, void *dst, size_t n) {
+            size_t got{};
+            io=ReadRawLocked(d.path,at,dst,n,&got);
+            return R_SUCCEEDED(io) && got==n;
+        };
+        auto &cache=*m_package_routes;
+        auto ensure_workspace = [&]() {
+            if (!cache.codec_workspace) cache.codec_workspace.reset(new(std::nothrow) u64[(package_codec::WorkspaceSize+7)/8]);
+            if (!cache.codec_workspace) { io=usb::ResultMemAllocFailure(); return false; }
+            return true;
+        };
+        auto decode = [&](void *dst, size_t decoded, const void *src, size_t packed) {
+            if (!ensure_workspace()) return false;
+            return package_codec::Decompress(cache.codec_workspace.get(),package_codec::WorkspaceSize,dst,decoded,src,packed);
+        };
+        auto huffman = [&](void *dst, size_t decoded, const void *tree, size_t tree_size, const void *src, size_t packed, bool four) {
+            if (!ensure_workspace()) return false;
+            return package_codec::DecodeLiterals(cache.codec_workspace.get(),package_codec::WorkspaceSize,dst,decoded,tree,tree_size,src,packed,four);
+        };
+        auto ctr = [&](void *dst, size_t n, const u8 *key, const u8 *nonce, u64 at) {
+            return package_codec::ApplyCtr(dst,n,key,nonce,at);
+        };
+        auto side = [&](u64 at, void *dst, size_t n) {
+            size_t got{};
+            io = ReadRawLocked(route.index_path, at, dst, n, &got);
+            return R_SUCCEEDED(io) && got == n;
+        };
+        const auto rc = route.solid
+            ? route.solid->ReadBytes(offset,data,size,read,side,huffman,ctr,cache.solid_scratch)
+            : route.blocks->ReadBytes(offset,data,size,read,decode,ctr,cache.scratch);
+        R_TRY(io);
+        R_UNLESS(rc != package_blocks::Outcome::NoMemory, usb::ResultMemAllocFailure());
+        R_UNLESS(rc == package_blocks::Outcome::Ok, usb::ResultFileNotFound());
+        *out=size;
+        R_SUCCEED();
+    }
+
+    Result Service::ResolveFileLocked(const char *path, volume::FileInfo *out, PackageRoute **route) {
+        *route = nullptr;
+        R_TRY(GetRawInfoLocked(path, out));
+        if (out->directory || out->size != sizeof(package_ref::Descriptor)) R_SUCCEED();
+        u8 id[16];
+        if (!package_ref::RegisteredId(path, id)) R_SUCCEED();
+        R_TRY(EnsurePackageCacheLocked());
+        auto &cache=*m_package_routes;
+        for (unsigned i=0; i<cache.count; ++i) {
+            auto &entry=cache.entries[i];
+            if (std::strcmp(entry.registered,path)) continue;
+            *route=&entry;
+            out->size=entry.descriptor.size;
+            R_SUCCEED();
+        }
+        package_ref::Descriptor descriptor{};
+        size_t count{};
+        R_TRY(ReadRawLocked(path, 0, &descriptor, sizeof(descriptor), &count));
+        R_UNLESS(count == sizeof(descriptor), usb::ResultFileNotFound());
+        if (std::memcmp(descriptor.magic, package_ref::Magic, 8)) R_SUCCEED();
+        R_UNLESS(package_ref::ValidDescriptor(descriptor, id), usb::ResultFileNotFound());
+        auto &entry=cache.entries[cache.next];
+        R_TRY(ValidatePackageLocked(entry,descriptor));
+        std::memcpy(entry.registered,path,sizeof(entry.registered));
+        cache.next=(cache.next+1)%util::size(cache.entries);
+        if (cache.count<util::size(cache.entries)) ++cache.count;
+        *route=&entry;
+        out->size=descriptor.size;
+        R_SUCCEED();
+    }
+
+    Result Service::PreviewPackageAtGeneration(const package_ref::Descriptor &descriptor, u64 offset, void *out,
+                                               size_t size, size_t *out_read, u64 generation) {
+        R_UNLESS(out_read && (!size || out) && size<=1_MB && package_ref::ValidDescriptor(descriptor,descriptor.content_id),
+                 usb::ResultInvalidParameter());
+        *out_read=0;
+        R_TRY(BeginSystemOperation());
+        ON_SCOPE_EXIT { EndSystemOperation(); };
+        std::scoped_lock lk(m_volume_mutex);
+        R_TRY(CheckMediaGenerationLocked(generation));
+        R_TRY(EnsurePackageCacheLocked());
+        auto &preview=m_package_routes->preview;
+        Result rc = ResultSuccess();
+        if (std::memcmp(&preview.descriptor,&descriptor,sizeof(descriptor))) rc=ValidatePackageLocked(preview,descriptor);
+        if (R_SUCCEEDED(rc)) rc=ReadPackageLocked(preview,offset,out,size,out_read);
+        CompleteIoLocked(rc);
+        R_RETURN(rc);
+    }
+
+    Result Service::CheckPackageWriteLocked(const char *path) {
+        u8 id[16];
+        if (!package_ref::RegisteredId(path, id)) R_SUCCEED();
+        volume::FileInfo physical{};
+        R_TRY(GetRawInfoLocked(path, &physical));
+        if (physical.directory || physical.size != sizeof(package_ref::Descriptor)) R_SUCCEED();
+        char magic[sizeof(package_ref::Magic)-1];
+        size_t got{};
+        R_TRY(ReadRawLocked(path, 0, magic, sizeof(magic), &got));
+        R_UNLESS(got == sizeof(magic), usb::ResultTransactionError());
+        R_UNLESS(std::memcmp(magic, package_ref::Magic, sizeof(magic)) != 0, usb::ResultOperationDenied());
+        R_SUCCEED();
+    }
+
+    Result Service::TranslateReadLocked(const char **path, u64 *offset, size_t *size, void *buffer, size_t *out_read, bool *handled) {
+        *handled=false;
+        u8 id[16];
+        if (!package_ref::RegisteredId(*path, id)) R_SUCCEED();
+        volume::FileInfo info{};
+        PackageRoute *route;
+        R_TRY(ResolveFileLocked(*path, &info, &route));
+        if (route) {
+            if (route->blocks || route->solid) {
+                *handled=true;
+                R_RETURN(ReadPackageLocked(*route,*offset,buffer,*size,out_read));
+            }
+            const auto &d=route->descriptor;
+            R_UNLESS(*offset <= d.size, usb::ResultInvalidParameter());
+            *size = static_cast<size_t>(std::min<u64>(*size, d.size - *offset));
+            *offset += d.offset;
+            *path = d.path;
+        }
+        R_SUCCEED();
+    }
+
+    Result Service::ResolveListedSizesLocked(const char *parent, volume::DirectoryEntryInfo *entries, size_t count) {
+        if (std::strlen(parent) != 20 || !package_ref::EqualAscii(parent, "/registered/000000", 18)) R_SUCCEED();
+        for (size_t i=0; i<count; ++i) {
+            auto &entry = entries[i];
+            if (entry.directory || entry.size != sizeof(package_ref::Descriptor) || std::strlen(entry.name) != 36) continue;
+            char path[package_ref::RegisteredPathLength+1];
+            util::SNPrintf(path, sizeof(path), "%s/%s", parent, entry.name);
+            volume::FileInfo info{};
+            PackageRoute *route;
+            const auto rc = ResolveFileLocked(path, &info, &route);
+            // A removed archive or invalid codec belongs to this one member.
+            // Propagate a real drive/generation error to the directory caller.
+            if (usb::ResultFileNotFound::Includes(rc) || usb::ResultGameImageUnsupported::Includes(rc)) {
+                entry.size=0;
+                continue;
+            }
+            R_TRY(rc);
+            entry.size = info.size;
+        }
+        R_SUCCEED();
     }
 
     Service::Service(bool read_only) : m_read_only(read_only) {
@@ -71,7 +342,8 @@ namespace ams::usb::storage {
         if (this->IsRunning()) {
             static_cast<void>(this->Stop());
         }
-        delete m_game_read_cache;m_game_read_cache=nullptr;
+        delete m_game_read_cache;
+        delete m_package_routes;
     }
 
     Result Service::BeginSystemOperation() {
@@ -134,7 +406,7 @@ namespace ams::usb::storage {
         m_checkpoint_valid = false;
         m_checkpoint_pending = false;
         m_sleep_marker_armed = false;
-        if (m_game_read_cache) m_game_read_cache->Clear();
+        ClearReadCachesLocked();
         this->AdvanceMediaGeneration();
         this->SetState(State::Starting, usb::ResultMediaChanged());
         this->RequestReconnect();
@@ -209,7 +481,7 @@ namespace ams::usb::storage {
             R_TRY(m_writable_volume.WriteSleepMarker(m_sleep_marker, &m_sleep_marker_armed));
         }
         stage(diag::SyncDevice);
-        if (m_device.NeedsSystemSleepSync()) R_TRY(m_device.SynchronizeCacheForEject(deadline));
+        if (m_device.NeedsSystemSleepSync()) R_TRY(m_device.SynchronizeCacheForEject(deadline, preparing));
         stage(diag::VerifyMarker);
         if (m_sleep_marker_armed) R_TRY(VerifySleepMarker());
         stage(diag::ReadFingerprint);
@@ -222,7 +494,7 @@ namespace ams::usb::storage {
         if (!m_checkpoint_pending || IsSystemPowerPaused()) return;
         m_checkpoint_pending = false;
         m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
         Status status{};
         if (R_FAILED(GetStatus(&status)) || status.state != State::Ready) return;
         {
@@ -279,7 +551,7 @@ namespace ams::usb::storage {
             m_sleep_had_media = m_device.IsInitialized();
             const bool checkpoint_valid = m_checkpoint_valid;
             m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
             m_checkpoint_pending = false;
             sleep_diagnostics::prepare_stage.store(sleep_diagnostics::CheckVolume);
             sleep_diagnostics::checkpoint_used.store(0);
@@ -573,7 +845,7 @@ namespace ams::usb::storage {
                 sleep_diagnostics::rebind_stage.store(7);
             }
             m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
             m_checkpoint_pending = m_sleep_had_media && m_writable_ready;
             sleep_diagnostics::last_result.store(0);
             m_power_cv.Broadcast();
@@ -693,22 +965,8 @@ namespace ams::usb::storage {
             startup_lock_wait.Finish();
             const startup_io_diagnostics::PhaseScope startup_work(NexusStartupIo_Metadata);
             { std::scoped_lock state_lk(m_mutex); R_UNLESS(!m_eject.Blocked(),usb::ResultResourceBusy()); }
-            if (m_writable_ready) {
-                result = m_writable_volume.GetFileInfo(path, out);
-            } else {
-                switch (m_filesystem_type) {
-                    case FileSystemType::Fat32:
-                        result = m_fat32_volume.GetFileInfo(path, out);
-                        break;
-                    case FileSystemType::ExFat:
-                        result = m_exfat_volume.GetFileInfo(path, out);
-                        break;
-                    case FileSystemType::Unknown:
-                        result = usb::ResultNotInitialized();
-                        break;
-                    AMS_UNREACHABLE_DEFAULT_CASE();
-                }
-            }
+            PackageRoute *route;
+            result = ResolveFileLocked(path, out, &route);
             this->CompleteIoLocked(result);
         }
         R_RETURN(result);
@@ -726,22 +984,9 @@ namespace ams::usb::storage {
             startup_lock_wait.Finish();
             volume_wait.Finish(ResultSuccess());
             { std::scoped_lock state_lk(m_mutex); R_UNLESS(!m_eject.Blocked(),usb::ResultResourceBusy()); }
-            if (m_writable_ready) {
-                result = m_writable_volume.ReadFile(path, offset, buffer, size, out_read);
-            } else {
-                switch (m_filesystem_type) {
-                    case FileSystemType::Fat32:
-                        result = m_fat32_volume.ReadFile(path, offset, buffer, size, out_read);
-                        break;
-                    case FileSystemType::ExFat:
-                        result = m_exfat_volume.ReadFile(path, offset, buffer, size, out_read);
-                        break;
-                    case FileSystemType::Unknown:
-                        result = usb::ResultNotInitialized();
-                        break;
-                    AMS_UNREACHABLE_DEFAULT_CASE();
-                }
-            }
+            bool handled;
+            result = TranslateReadLocked(&path, &offset, &size, buffer, out_read, &handled);
+            if (R_SUCCEEDED(result) && !handled) result = ReadRawLocked(path, offset, buffer, size, out_read);
             this->CompleteIoLocked(result);
         }
         R_RETURN(result);
@@ -774,6 +1019,7 @@ namespace ams::usb::storage {
                     AMS_UNREACHABLE_DEFAULT_CASE();
                 }
             }
+            if (R_SUCCEEDED(result)) result = ResolveListedSizesLocked(path, out, *out_count);
             this->CompleteIoLocked(result);
         }
         R_RETURN(result);
@@ -790,22 +1036,8 @@ namespace ams::usb::storage {
             startup_lock_wait.Finish();
             const startup_io_diagnostics::PhaseScope startup_work(NexusStartupIo_Metadata);
             R_TRY(this->CheckMediaGenerationLocked(media_generation));
-            if (m_writable_ready) {
-                result = m_writable_volume.GetFileInfo(path, out);
-            } else {
-                switch (m_filesystem_type) {
-                    case FileSystemType::Fat32:
-                        result = m_fat32_volume.GetFileInfo(path, out);
-                        break;
-                    case FileSystemType::ExFat:
-                        result = m_exfat_volume.GetFileInfo(path, out);
-                        break;
-                    case FileSystemType::Unknown:
-                        result = usb::ResultNotInitialized();
-                        break;
-                    AMS_UNREACHABLE_DEFAULT_CASE();
-                }
-            }
+            PackageRoute *route;
+            result = ResolveFileLocked(path, out, &route);
             this->CompleteIoLocked(result);
         }
         R_RETURN(result);
@@ -818,7 +1050,7 @@ namespace ams::usb::storage {
         R_TRY(CheckMediaGenerationLocked(media_generation));
         // The native read-only FAT32/exFAT readers already read through to disk.
         R_SUCCEED_IF(!m_writable_ready);
-        if (m_game_read_cache) m_game_read_cache->Clear();
+        ClearReadCachesLocked();
         const Result rc = m_writable_volume.InvalidateReadCache();
         CompleteIoLocked(rc);
         R_RETURN(rc);
@@ -834,11 +1066,26 @@ namespace ams::usb::storage {
         {
             pause_diagnostics::Scope volume_wait(pause_diagnostics::Stage::VolumeReadWait, size);
             startup_io_diagnostics::PhaseScope startup_lock_wait(NexusStartupIo_LockWait);
-            std::scoped_lock lk(m_volume_mutex);
+            std::unique_lock lk(m_volume_mutex);
             startup_lock_wait.Finish();
             volume_wait.Finish(ResultSuccess());
             R_TRY(this->CheckMediaGenerationLocked(media_generation));
-            *out_read=0;
+            *out_read = 0;
+            bool handled;
+            result = TranslateReadLocked(&path, &offset, &size, buffer, out_read, &handled);
+            if (R_FAILED(result) || handled) { CompleteIoLocked(result); R_RETURN(result); }
+            u8 net_key[32];
+            if (NetworkKey(path,net_key)) {
+                lk.unlock();
+                size_t got{};
+                const auto network_result=NetworkRead(net_key,offset,buffer,size,&got);
+                lk.lock();
+                R_TRY(this->CheckMediaGenerationLocked(media_generation));
+                R_TRY(network_result);
+                *out_read=got;
+                R_SUCCEED();
+            }
+            R_SUCCEED_IF(size == 0);
             if (use_game_cache && buffer && size && size<=game_read::Cache::ReadAheadBytes && m_writable_ready) {
                 if (!m_game_read_cache) m_game_read_cache=new (std::nothrow) game_read::Cache;
                 if (m_game_read_cache) {
@@ -860,22 +1107,7 @@ namespace ams::usb::storage {
                     }
                 }
             }
-            if (m_writable_ready) {
-                result = m_writable_volume.ReadFile(path, offset, buffer, size, out_read);
-            } else {
-                switch (m_filesystem_type) {
-                    case FileSystemType::Fat32:
-                        result = m_fat32_volume.ReadFile(path, offset, buffer, size, out_read);
-                        break;
-                    case FileSystemType::ExFat:
-                        result = m_exfat_volume.ReadFile(path, offset, buffer, size, out_read);
-                        break;
-                    case FileSystemType::Unknown:
-                        result = usb::ResultNotInitialized();
-                        break;
-                    AMS_UNREACHABLE_DEFAULT_CASE();
-                }
-            }
+            result = ReadRawLocked(path, offset, buffer, size, out_read);
             this->CompleteIoLocked(result);
         }
         R_RETURN(result);
@@ -908,6 +1140,7 @@ namespace ams::usb::storage {
                     AMS_UNREACHABLE_DEFAULT_CASE();
                 }
             }
+            if (R_SUCCEEDED(result)) result = ResolveListedSizesLocked(path, out, *out_count);
             this->CompleteIoLocked(result);
         }
         R_RETURN(result);
@@ -972,7 +1205,7 @@ namespace ams::usb::storage {
             result = this->CheckMediaGenerationLocked(media_generation);
             if (R_SUCCEEDED(result)) {
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = false;
                 result = m_writable_ready ? m_writable_volume.CreateFile(path, size) : static_cast<Result>(usb::ResultOperationDenied());
             }
@@ -993,9 +1226,10 @@ namespace ams::usb::storage {
             startup_lock_wait.Finish();
             const startup_io_diagnostics::PhaseScope startup_work(NexusStartupIo_Metadata);
             result = this->CheckMediaGenerationLocked(media_generation);
+            if (R_SUCCEEDED(result)) result = CheckPackageWriteLocked(path);
             if (R_SUCCEEDED(result)) {
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = false;
                 result = m_writable_ready ? m_writable_volume.ResizeFile(path, size) : static_cast<Result>(usb::ResultOperationDenied());
             }
@@ -1018,7 +1252,7 @@ namespace ams::usb::storage {
             result = this->CheckMediaGenerationLocked(media_generation);
             if (R_SUCCEEDED(result)) {
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = false;
                 result = m_writable_ready ? m_writable_volume.DeleteFile(path) : static_cast<Result>(usb::ResultOperationDenied());
             }
@@ -1041,7 +1275,7 @@ namespace ams::usb::storage {
             result = this->CheckMediaGenerationLocked(media_generation);
             if (R_SUCCEEDED(result)) {
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = false;
                 result = m_writable_ready ? m_writable_volume.RenameFile(old_path, new_path) : static_cast<Result>(usb::ResultOperationDenied());
             }
@@ -1066,9 +1300,10 @@ namespace ams::usb::storage {
             startup_lock_wait.Finish();
             volume_wait.Finish(ResultSuccess());
             result = this->CheckMediaGenerationLocked(media_generation);
+            if (R_SUCCEEDED(result)) result = CheckPackageWriteLocked(path);
             if (R_SUCCEEDED(result)) {
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = false;
                 result = m_writable_ready ? m_writable_volume.WriteFile(path, offset, buffer, size, out_written) : static_cast<Result>(usb::ResultOperationDenied());
             }
@@ -1091,7 +1326,7 @@ namespace ams::usb::storage {
             result = this->CheckMediaGenerationLocked(media_generation);
             if (R_SUCCEEDED(result)) {
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = false;
                 result = m_writable_ready ? m_writable_volume.CreateDirectory(path) : static_cast<Result>(usb::ResultOperationDenied());
             }
@@ -1327,6 +1562,8 @@ namespace ams::usb::storage {
             if(m_writable_volume.IsInitialized()) R_TRY(m_writable_volume.Finalize());
             if(m_fat32_volume.IsInitialized()) R_TRY(m_fat32_volume.Finalize());
             if(m_exfat_volume.IsInitialized()) R_TRY(m_exfat_volume.Finalize());
+            delete m_package_routes;
+            m_package_routes=nullptr;
             m_writable_ready=false;m_filesystem_type=FileSystemType::Unknown;
             R_SUCCEED();
         })) return true;
@@ -1795,7 +2032,7 @@ namespace ams::usb::storage {
             {
                 std::scoped_lock volume_lk(m_volume_mutex);
                 m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
                 m_checkpoint_pending = m_writable_ready && !m_skip_checkpoint_on_next_mount;
                 m_skip_checkpoint_on_next_mount = false;
                 this->SetReady(selected_geometry, selected_inquiry, selected_partition, selected_filesystem_type, selected_partition_index, selected_partition_count, selected_interface_id, selected_lun, m_writable_ready);
@@ -1884,7 +2121,7 @@ namespace ams::usb::storage {
     }
 
     void Service::CompleteIoLocked(Result result) {
-        if (R_FAILED(result) && m_game_read_cache) m_game_read_cache->Clear();
+        if (R_FAILED(result)) ClearReadCachesLocked();
         std::scoped_lock lk(m_mutex);
         m_status.last_io_result = result.GetValue();
         if (!ShouldDisconnectAfterIo(result) || m_status.state != State::Ready) return;
@@ -1941,8 +2178,10 @@ namespace ams::usb::storage {
     void Service::Disconnect() {
         command_health::media_ready.store(false);
         std::scoped_lock lk(m_volume_mutex);
+        delete m_package_routes;
+        m_package_routes=nullptr;
         m_checkpoint_valid = false;
-            if (m_game_read_cache) m_game_read_cache->Clear();
+            ClearReadCachesLocked();
         m_checkpoint_pending = false;
         // Stop while parked must not flush dirty handles into a sleeping host.
         if (IsSystemPowerPaused()) m_device.Quarantine();
@@ -2008,6 +2247,10 @@ namespace ams::usb::storage {
         R_UNLESS(out != nullptr, usb::ResultInvalidParameter());
         *out = 0;
         R_SUCCEED();
+    }
+
+    Result Service::PreviewPackageAtGeneration(const package_ref::Descriptor &, u64, void *, size_t, size_t *, u64) {
+        R_THROW(usb::ResultOperationDenied());
     }
 
     Result Service::GetFileInfo(const char *, volume::FileInfo *) {

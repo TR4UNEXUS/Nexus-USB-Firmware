@@ -20,6 +20,7 @@
 #include "ldr_patcher.hpp"
 #include "ldr_usb_launch_selection.hpp"
 
+#include "sd_packet.hpp"
 namespace ams::ldr {
 
     namespace {
@@ -170,6 +171,7 @@ namespace ams::ldr {
             RecordUsbLoaderTrace(usb::content::LoaderProbeStage::NsPrePglPatchDiagnostic, loc, ResultSuccess(), ncm::StorageId::None, ncm::StorageId::None, nullptr, text);
         }
 
+#include "sd_selection.inc"
         Result BindUsbExternalCode(const char *path, const ncm::ProgramLocation &loc) {
             R_UNLESS(path != nullptr, fs::ResultInvalidPath());
             R_UNLESS(IsUsbContentPath(path), fs::ResultInvalidPath());
@@ -180,14 +182,18 @@ namespace ams::ldr {
             /* Keep the bounded snapshot out of Loader's 16 KiB heap and small
              * request stack. Never resolve metadata from an active FS hook. */
             static os::SdkMutex selection_mutex;
-            static usb::content::LaunchContent selection;
+            static usb::content::SdLaunchPacket network_packet;
+            const bool network=std::strncmp(path,"usbcontent:/nxsdnet/",20)==0;
+            auto& selection=network_packet.content;
             std::scoped_lock selection_lock(selection_mutex);
             ncm::ContentMetaDatabase db;
             ncm::ContentStorage host;
             R_TRY(ncm::OpenContentMetaDatabase(std::addressof(db), ncm::StorageId::SdCard));
-            R_TRY(ncm::OpenContentStorage(std::addressof(host), ncm::StorageId::Host));
+            R_TRY(ncm::OpenContentStorage(std::addressof(host), network?ncm::StorageId::SdCard:ncm::StorageId::Host));
             bool is_usb = false;
-            const Result selection_result = SelectUsbLaunchContent(std::addressof(selection), db, host, loc.program_id, std::addressof(is_usb));
+            network_packet.count=0;network_packet.tag=usb::content::SdPacketTag;
+            SdNetworkSelection markers{host,network_packet};
+            const Result selection_result = network ? SelectUsbLaunchContent(&selection,db,markers,loc.program_id,&is_usb) : SelectUsbLaunchContent(std::addressof(selection), db, host, loc.program_id, std::addressof(is_usb));
             char selection_text[128]{};
             util::SNPrintf(selection_text, sizeof(selection_text), "MP1 app=%016llx index=%u patch=%016llx version=%u addons=%u usb=%u",
                 static_cast<unsigned long long>(selection.application_id),
@@ -220,7 +226,7 @@ namespace ams::ldr {
                 },
                 .buffers = {
                     { std::addressof(verification), sizeof(verification) },
-                    { std::addressof(selection), sizeof(selection) },
+                    { std::addressof(network_packet), network?sizeof(network_packet):sizeof(selection) },
                 },
                 .out_num_objects = 1,
                 .out_objects = std::addressof(filesystem_service)));
@@ -267,6 +273,31 @@ namespace ams::ldr {
              * keeps DBI and every unmapped SD application entirely on stock
              * Loader behavior while allowing a mapped title to recover from a
              * transient worker/status race at the launch boundary. */
+            static bool ncm_client_initialized = false;
+            if (!ncm_client_initialized) {
+                ncm::Initialize();
+                ncm_client_initialized = true;
+            }
+
+            if(storage_id==ncm::StorageId::SdCard){
+                ncm::ContentMetaDatabase db;
+                ncm::ContentStorage sd;
+                ncm::ContentMetaKey key{};ncm::ContentId id{};
+                s64 len{};
+                if(R_SUCCEEDED(ncm::OpenContentMetaDatabase(&db,storage_id)) &&
+                   R_SUCCEEDED(ResolveUsbProgramContent(&key,&id,db,loc.program_id)) &&
+                   R_SUCCEEDED(ncm::OpenContentStorage(&sd,storage_id)) &&
+                   R_SUCCEEDED(sd.GetSize(&len,id)) && len==nexus_sdnet::FileBytes){
+                    nexus_sdnet::Member m{};
+                    if(R_SUCCEEDED(sd.ReadContentIdFile(&m,sizeof(m),id,nexus_sdnet::HeaderBytes)) && nexus_sdnet::Valid(m,id.uuid.data)){
+                        util::SNPrintf(out->str,sizeof(out->str),"usbcontent:/nxsdnet/%016llx",static_cast<unsigned long long>(loc.program_id.value));
+                        const Result rc=BindUsbExternalCode(out->str,loc);
+                        if(out_usb_error)*out_usb_error=rc;
+                        return R_SUCCEEDED(rc);
+                    }
+                }
+            }
+
             if (!usb::content::UseFileSystemContentRoute
                 && !ncm::IsUsbTitleMapped(loc.program_id)) {
                 RecordUsbLoaderProbe(usb::content::LoaderProbeStage::UsbTitleMapMiss, loc, ncm::ResultContentNotFound());
@@ -277,12 +308,6 @@ namespace ams::ldr {
             /* Initialize the remote NCM client only after a user-storage title
              * has passed the durable USB-map gate. Ordinary system startup and
              * unmapped applications therefore remain entirely stock. */
-            static bool ncm_client_initialized = false;
-            if (!ncm_client_initialized) {
-                ncm::Initialize();
-                ncm_client_initialized = true;
-            }
-
             if (usb::content::UseFileSystemContentRoute
                 && !ncm::IsUsbContentRouteReady()) {
                 return false;

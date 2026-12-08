@@ -11,6 +11,7 @@ namespace ams::mitm::usb_storage::impl {
      * Native FS/SD can still block; this is not an out-of-band crash logger. */
     class TraceFileSystem {
         private:
+            bool m_first_publish = true;
             FsFileSystem m_sd{};
 
             Result Initialize() {
@@ -61,6 +62,18 @@ namespace ams::mitm::usb_storage::impl {
                 }
                 /* Replace only after a complete flushed write. As before, a
                  * failed publication must not acknowledge unsaved records. */
+                if (m_first_publish) {
+                    constexpr const char *Previous = "/atmosphere/logs/usb_loader_trace.previous.txt";
+                    FsDirEntryType type{};
+                    const Result existing = fsFsGetEntryType(&m_sd, Final, &type);
+                    if (R_SUCCEEDED(existing)) {
+                        R_TRY(DeleteIfPresent(Previous));
+                        R_TRY(fsFsRenameFile(&m_sd, Final, Previous));
+                    } else {
+                        R_UNLESS(ams::fs::ResultPathNotFound::Includes(existing), existing);
+                    }
+                    m_first_publish = false;
+                }
                 R_TRY(DeleteIfPresent(Final));
                 R_RETURN(fsFsRenameFile(std::addressof(m_sd), Temporary, Final));
             }
