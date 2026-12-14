@@ -1,10 +1,12 @@
 # Nexus USB Firmware
 
-USB storage, game-content routing, registration, database and Loader integration for **Nexus Atmosphere 1.12.2 NX4**, with **Switch system version 23.5.0** support. This repository also contains **Nexus USB Content 1.3.3**, the drive information and safe-eject overlay.
+USB storage, game-content routing, registration, database and Loader integration for **Nexus Atmosphere 1.12.3 NX5**, with **Switch system version 23.6.0** support. This repository also contains **Nexus USB Content 1.3.3**, the drive information and safe-eject overlay.
 
-NX4 adds SMB and NFS Direct Play, with HOME links on microSD or USB. The [network reader](overlay/companions/network-direct-play-reader) includes its build instructions.
+NX5 supports SMB and NFS Direct Play, with HOME links on microSD or USB. The [network reader](overlay/companions/network-direct-play-reader) includes its build instructions.
 
 ## What's included
+
+- All five NX5 packs use [SaltyNX Games Only](optional/saltynx-games-only). The two [Xenosphere editions](optional/nx5-xenosphere) add Vista support on emuMMC.
 
 - Safe eject releases the temporary USB game archive after closing a title. USB Content 1.3.3 displays distinct notifications for connection, safe eject and unexpected removal. Wait for **Safe to unplug** before disconnecting the drive.
 
@@ -17,7 +19,7 @@ NX4 adds SMB and NFS Direct Play, with HOME links on microSD or USB. The [networ
 
 ## How it fits together
 
-USB support spans several Atmosphere modules. This is a source overlay on the exact [Nexus Atmosphere](https://github.com/TR4UNEXUS/Nexus-Atmosphere) commit recorded in `base.json`, not a standalone USB-driver KIP. The preparation tool checks out that base and applies the source here. All three NX4 packs need the matching core and separate Nexus Loader.
+USB support spans several Atmosphere modules. This is a source overlay on the exact [Nexus Atmosphere](https://github.com/TR4UNEXUS/Nexus-Atmosphere) commit recorded in `base.json`, not a standalone USB-driver KIP. The preparation tool checks out that base and applies the source here. All five NX5 packs need the matching core and separate Nexus Loader.
 
 | Folder | Purpose |
 | --- | --- |
@@ -30,7 +32,7 @@ USB support spans several Atmosphere modules. This is a source overlay on the ex
 | `overlay/companions/usb-content-overlay` | Nexus USB Content 1.3.3 source and tests |
 | `overlay/companions/horizon-oc-monitor-reference/lib/libultrahand` | Historical UI library and licences |
 | `overlay/tests/nexus-integration` | Host regression tests |
-| `optional` | Historical combined HOC and HS2 source; not used by NX1 |
+| `optional` | NX5 Games Only and Xenosphere sources, plus historical loader variants |
 
 Library namespaces are included in full so headers and implementations stay together. The pinned base supplies the remaining core, build scripts and version support. Standard builds retain the original Atmosphere splash; `overlay/variants/nexus-themed` supplies the compressed Nexus splash variant.
 
@@ -40,7 +42,7 @@ See [BUILDING.md](BUILDING.md), [CHANGELOG.md](CHANGELOG.md) and [CONTRIBUTING.m
 
 The firmware cross-build and host checks passed. Safe eject after closing a USB game was confirmed on a Switch. No claim is made that every game, drive or system module works.
 
-For downloads, visit [Nexus USB HATS releases](https://github.com/TR4UNEXUS/Nexus-USB-HATS/releases). [Nexus Manager source](https://github.com/TR4UNEXUS/Nexus-Manager-Source) is maintained separately; these packs include Manager 0.2.40.
+For downloads, visit [Nexus USB HATS releases](https://github.com/TR4UNEXUS/Nexus-USB-HATS/releases). [Nexus Manager source](https://github.com/TR4UNEXUS/Nexus-Manager-Source) is maintained separately; these packs include Manager 0.2.89.
 
 ## Support Nexus
 
